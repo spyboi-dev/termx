@@ -340,16 +340,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // Multiple windows: the floating top buttons and the sidebar.
     // The sidebar is the Grok sidebar's shape — full-screen, pure
     // black, profile row on top, guest status banner, nav rows,
-    // the window list, and a bottom bar with Settings, search and
-    // a new-window button — not the old 300 pt glass panel.
+    // the window list, and a bottom bar with Settings and Files —
+    // not the old 300 pt glass panel.
     TXTerminalSessionManager *_sessionManager;
     UIView *_sidebarView; // full width, slides in from the left
     UIStackView *_sidebarSessionStack; // window cards, rebuilt on change
     NSLayoutConstraint *_sidebarLeadingConstraint; // -width when closed, 0 open
-    NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // lifts over the keyboard while searching
-    UITextField *_sidebarSearchField; // filters the window list
-    NSString *_sidebarSearchText; // current filter, nil/empty means all windows
-    UIView *_sidebarBottomBar; // gear, search, new-window: the swipe-to-close guard
+    NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // -12 from the safe bottom
+    UIView *_sidebarBottomBar; // gear, files: the swipe-to-close guard
     BOOL _sidebarVisible;
     // Paste serialisation: a generation counter (a new paste, a
     // dismiss, a window switch or a guest death invalidates the
@@ -436,17 +434,6 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(terminalThemeDidChange:)
                                                  name:TXTerminalThemeDidChangeNotification
-                                               object:nil];
-    // The sidebar's search keyboard lifts the bottom bar above it
-    // (tx_sidebarKeyboardWillShow/Hide); removed with everything
-    // else in dealloc, which removes all observers for self.
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(tx_sidebarKeyboardWillShow:)
-                                                 name:UIKeyboardWillShowNotification
-                                               object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(tx_sidebarKeyboardWillHide:)
-                                                 name:UIKeyboardWillHideNotification
                                                object:nil];
     _keyHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [_keyHaptic prepare];
@@ -1116,7 +1103,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [_sidebarView addSubview:windowsHeader];
 
     // Window cards: a scrollable vertical stack, rebuilt whenever
-    // the session list changes or the search filter changes.
+    // the session list changes.
     UIScrollView *sidebarScroll = [[UIScrollView alloc] init];
     sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarScroll];
@@ -1127,9 +1114,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _sidebarSessionStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebarScroll addSubview:_sidebarSessionStack];
 
-    // Bottom bar: the gear (Settings), a search pill that filters
-    // the window list, and a light compose circle that opens a new
-    // window — the Grok bottom bar's shape.
+    // Bottom bar: the gear (Settings) and the files button (the
+    // TermX folder in Files).
     UIView *bottomBar = [[UIView alloc] init];
     bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:bottomBar];
@@ -1138,59 +1124,10 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     gearButton.accessibilityLabel = @"Settings";
     gearButton.accessibilityHint = @"Opens Settings.";
     [bottomBar addSubview:gearButton];
-    UIView *searchPill = [[UIView alloc] init];
-    // Opaque dark fill: the translucent fill washed out on a Light
-    // terminal theme, and the #999 placeholder on it was 2.85:1.
-    searchPill.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
-    searchPill.layer.cornerRadius = 26;
-    searchPill.clipsToBounds = YES;
-    searchPill.translatesAutoresizingMaskIntoConstraints = NO;
-    [bottomBar addSubview:searchPill];
-    UIImageView *searchIcon = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIFontWeightMedium]]];
-    searchIcon.tintColor = TXThemeSecondaryTextColor();
-    searchIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    searchIcon.contentMode = UIViewContentModeScaleAspectFit;
-    [searchPill addSubview:searchIcon];
-    UITextField *searchField = [[UITextField alloc] init];
-    searchField.translatesAutoresizingMaskIntoConstraints = NO;
-    searchField.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    searchField.adjustsFontForContentSizeCategory = YES;
-    searchField.textColor = [UIColor whiteColor];
-    searchField.tintColor = [UIColor whiteColor];
-    // The placeholder states the scope ("Search windows"), not
-    // just "Search" — the VoiceOver label already said it.
-    searchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Search windows"
-        attributes:@{NSForegroundColorAttributeName: TXThemeSecondaryTextColor()}];
-    searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
-    searchField.returnKeyType = UIReturnKeySearch;
-    // A filter, not prose: no autocorrection, no capitalisation,
-    // no smart quotes/dashes, or the filter text itself changes
-    // under the user.
-    searchField.autocorrectionType = UITextAutocorrectionTypeNo;
-    searchField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    searchField.smartQuotesType = UITextSmartQuotesTypeNo;
-    searchField.smartDashesType = UITextSmartDashesTypeNo;
-    searchField.delegate = self;
-    searchField.accessibilityLabel = @"Search windows";
-    searchField.accessibilityHint = @"Filters the window list.";
-    [searchField addTarget:self action:@selector(onSidebarSearchChanged:) forControlEvents:UIControlEventEditingChanged];
-    [searchPill addSubview:searchField];
-    _sidebarSearchField = searchField;
-    UIButton *composeButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    composeButton.translatesAutoresizingMaskIntoConstraints = NO;
-    composeButton.backgroundColor = [UIColor colorWithWhite:0.92 alpha:1.0];
-    composeButton.layer.cornerRadius = 26;
-    composeButton.clipsToBounds = YES;
-    [composeButton setImage:[UIImage systemImageNamed:@"square.and.pencil" withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIFontWeightMedium]]
-                   forState:UIControlStateNormal];
-    composeButton.tintColor = [UIColor blackColor];
-    [composeButton addTarget:self action:@selector(onNewSession) forControlEvents:UIControlEventTouchUpInside];
-    composeButton.accessibilityLabel = @"New window";
-    composeButton.accessibilityHint = @"Opens a new terminal window.";
-    [bottomBar addSubview:composeButton];
+    UIButton *filesButton = [self tx_sidebarCircleButtonWithSymbol:@"folder" action:@selector(onOpenFiles)];
+    filesButton.accessibilityLabel = @"Files";
+    filesButton.accessibilityHint = @"Opens the TermX folder in Files.";
+    [bottomBar addSubview:filesButton];
 
     _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12];
     // The sidebar content scrolls as one list: the profile row is
@@ -1277,22 +1214,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         _sidebarBottomBarBottomConstraint,
         [gearButton.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
         [gearButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
-        [composeButton.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
-        [composeButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
-        [composeButton.widthAnchor constraintEqualToConstant:52],
-        [composeButton.heightAnchor constraintEqualToConstant:52],
-        [searchPill.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:12],
-        [searchPill.trailingAnchor constraintEqualToAnchor:composeButton.leadingAnchor constant:-12],
-        [searchPill.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
-        [searchPill.heightAnchor constraintEqualToConstant:52],
-        [searchIcon.leadingAnchor constraintEqualToAnchor:searchPill.leadingAnchor constant:16],
-        [searchIcon.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
-        [searchIcon.widthAnchor constraintEqualToConstant:20],
-        [searchIcon.heightAnchor constraintEqualToConstant:20],
-        [searchField.leadingAnchor constraintEqualToAnchor:searchIcon.trailingAnchor constant:8],
-        [searchField.trailingAnchor constraintEqualToAnchor:searchPill.trailingAnchor constant:-12],
-        [searchField.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
-        [searchField.heightAnchor constraintEqualToConstant:44],
+        [filesButton.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
+        [filesButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
     ]];
 
     // Swipe in from the left edge to open the sidebar, the way the
@@ -1304,9 +1227,18 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     edgePan.delegate = self;
     [self.view addGestureRecognizer:edgePan];
     _sidebarEdgePan = edgePan;
+    // The edge pan must win over the scroll pan: both see a swipe
+    // starting at the left edge, and the scroll pan recognises on
+    // the first movement while the edge pan needs the touch to
+    // travel from the edge — without this the scroll pan claims
+    // the touch first and the edge pan never fires, which is why
+    // swiping in from the left edge did nothing. The scroll pan
+    // waits for the edge pan to fail; a swipe not starting at the
+    // edge fails it at once, so ordinary scrolling is unaffected.
+    [_output.scrollPanGestureRecognizer requireGestureRecognizerToFail:edgePan];
     // Swipe left on the sidebar closes it, the way a sheet
     // dismisses. The delegate keeps it off the bottom bar, so a
-    // swipe starting on the search field never closes the sidebar
+    // swipe starting on the bottom bar never closes the sidebar
     // under the user's finger.
     UISwipeGestureRecognizer *closeSwipe = [[UISwipeGestureRecognizer alloc]
         initWithTarget:self action:@selector(onSidebarSwipeLeft:)];
@@ -2128,8 +2060,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [_output setCovered:visible];
     if (visible) {
         // The keyboard would cover the sidebar's bottom bar; dismiss
-        // it while the sidebar is open. Tapping the search pill
-        // brings it back for filtering.
+        // it while the sidebar is open.
         [self.view endEditing:YES];
         // Latched modifiers hide behind the full-screen sidebar:
         // release them now, or a Ctrl latched before opening
@@ -2169,14 +2100,8 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             }
         }
     } else {
-        // A closed sidebar forgets the search filter, so the list
-        // is whole again next time it opens. The bottom bar's
-        // keyboard lift goes back to its resting constant too, and
-        // the search field resigns — otherwise a lift from the last
-        // search stays stale under the next open.
-        _sidebarSearchText = nil;
-        _sidebarSearchField.text = nil;
-        [_sidebarSearchField resignFirstResponder];
+        // A closed sidebar rebuilds the list, so it is whole
+        // again next time it opens.
         _sidebarBottomBarBottomConstraint.constant = -12;
         [self rebuildSidebarSessions];
     }
@@ -2310,49 +2235,13 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self tx_presentSidebarDetail:[[TXLocalhostDetailViewController alloc] init]];
 }
 
-// The search pill: typing filters the window list live.
-- (void)onSidebarSearchChanged:(UITextField *)field {
-    _sidebarSearchText = field.text;
-    [self rebuildSidebarSessions];
-}
-
-// While the search keyboard is up, the bottom bar lifts above it
-// so the search pill stays visible and usable. The bar is anchored
-// to the safe bottom with constant -12, so the keyboard constant is
-// the keyboard height minus the safe inset, plus the same 12.
-- (void)tx_sidebarKeyboardWillShow:(NSNotification *)note {
-    if (!_sidebarVisible) return;
-    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    // The keyboard frame is in screen coordinates and can be
-    // empty or off-screen (an undocked/split keyboard, or a
-    // hardware keyboard with no software keyboard at all): use
-    // only the part that actually overlaps this view, and do
-    // nothing when there is none.
-    CGRect inView = [self.view convertRect:endFrame fromView:nil];
-    CGFloat kbHeight = CGRectGetHeight(CGRectIntersection(inView, self.view.bounds));
-    if (kbHeight <= 0) return;
-    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    UIViewAnimationOptions curve = (UIViewAnimationOptions)([note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16);
-    _sidebarBottomBarBottomConstraint.constant = -(kbHeight - self.view.safeAreaInsets.bottom + 12);
-    [UIView animateWithDuration:duration delay:0 options:curve animations:^{
-        [self.view layoutIfNeeded];
-    } completion:nil];
-}
-
-- (void)tx_sidebarKeyboardWillHide:(NSNotification *)note {
-    if (!_sidebarVisible) return;
-    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    UIViewAnimationOptions curve = (UIViewAnimationOptions)([note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16);
-    _sidebarBottomBarBottomConstraint.constant = -12;
-    [UIView animateWithDuration:duration delay:0 options:curve animations:^{
-        [self.view layoutIfNeeded];
-    } completion:nil];
-}
-
 - (void)onSidebarEdgePan:(UIScreenEdgePanGestureRecognizer *)pan {
-    if (pan.state == UIGestureRecognizerStateRecognized) {
-        // Already open: setSidebarVisible: would early-return, but
-        // the haptic must not fire for a no-op.
+    // Open as soon as the edge swipe is recognised (Began), not
+    // when the finger lifts: the sidebar starts opening under the
+    // swipe instead of waiting for it to end. Already open:
+    // setSidebarVisible: would early-return, but the haptic must
+    // not fire for a no-op.
+    if (pan.state == UIGestureRecognizerStateBegan) {
         if (_sidebarVisible) return;
         [self chromeSelectionHaptic];
         [self setSidebarVisible:YES animated:YES];
@@ -2365,9 +2254,8 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // dimmed subtitle, no icon. The selected card gets the dark gray
 // rounded fill; unselected cards stay clear. An X closes the
 // window (hidden when it is the only one). Tapping a card
-// switches to that window; tapping its X closes it. The search
-// pill filters by display name or tmux name; the tag is the
-// manager's index, so a filtered list still switches and closes
+// switches to that window; tapping its X closes it. The tag is the
+// manager's index, so the list still switches and closes
 // the right window.
 - (void)rebuildSidebarSessions {
     for (UIView *view in _sidebarSessionStack.arrangedSubviews) {
@@ -2375,17 +2263,8 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         [view removeFromSuperview];
     }
     NSArray<TXTerminalSession *> *sessions = _sessionManager.sessions;
-    NSString *filter = _sidebarSearchText;
-    BOOL filtering = (filter.length > 0);
-    NSUInteger shown = 0;
     for (NSUInteger i = 0; i < sessions.count; i++) {
         TXTerminalSession *session = sessions[i];
-        if (filtering &&
-            [session.displayName rangeOfString:filter options:NSCaseInsensitiveSearch].location == NSNotFound &&
-            [session.tmuxName rangeOfString:filter options:NSCaseInsensitiveSearch].location == NSNotFound) {
-            continue;
-        }
-        shown++;
         BOOL selected = (i == _sessionManager.currentIndex);
         UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
         card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2458,20 +2337,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             [closeButton.heightAnchor constraintEqualToConstant:44],
         ]];
         [_sidebarSessionStack addArrangedSubview:card];
-    }
-    if (filtering && shown == 0) {
-        UILabel *empty = [[UILabel alloc] init];
-        empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-        empty.adjustsFontForContentSizeCategory = YES;
-        empty.textColor = TXThemeSecondaryTextColor();
-        empty.text = [NSString stringWithFormat:@"No windows match \"%@\"", filter];
-        empty.numberOfLines = 0;
-        empty.translatesAutoresizingMaskIntoConstraints = NO;
-        [_sidebarSessionStack addArrangedSubview:empty];
-        [NSLayoutConstraint activateConstraints:@[
-            [empty.leadingAnchor constraintEqualToAnchor:_sidebarSessionStack.leadingAnchor constant:4],
-            [empty.trailingAnchor constraintEqualToAnchor:_sidebarSessionStack.trailingAnchor constant:-4],
-        ]];
     }
 }
 
@@ -3426,9 +3291,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 }
 
 // The sidebar's swipe/pan-to-close must not fire from the bottom
-// bar: a swipe starting on the search field, the gear or the
-// compose button would close the sidebar while the user is trying
-// to use it. Touches anywhere else in the sidebar may close it.
+// bar: a swipe starting on the gear or the files button would close
+// the sidebar while the user is trying to use it. Touches anywhere
+// else in the sidebar may close it.
 // The exit pan's true touch start is captured here, before the
 // recognizer has moved ~10 pt.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
@@ -3590,14 +3455,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // through shouldChangeCharactersInRange: (a UITextField never
 // inserts a newline). Without this method Return does nothing and
 // the command never runs. Send Ghostty's Enter and keep the
-// keyboard up. Return in the sidebar's search field is the one
-// exception: it dismisses the keyboard instead of typing Enter
-// into the terminal.
+// keyboard up.
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    if (textField == _sidebarSearchField) {
-        [textField resignFirstResponder];
-        return NO;
-    }
+    (void)textField;
     [self tx_sendEnter];
     return NO;
 }
@@ -3659,11 +3519,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range
     replacementString:(NSString *)string {
-    // The sidebar search field is a real text field: its keystrokes
-    // filter the window list (onSidebarSearchChanged:), they must
-    // never reach Ghostty — and this delegate returning NO for
-    // every change is what broke typing in it entirely.
-    if (textField == _sidebarSearchField) return YES;
+    (void)textField;
     if (![self tx_engineAcceptsInput]) {
         [self tx_showInputDroppedFeedback];
         return NO;

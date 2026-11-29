@@ -256,16 +256,29 @@ static void TXGhosttyWriteClipboard(
     // The sidebar is open over the terminal: the tick link is
     // paused and the tick draws nothing until uncovered.
     BOOL _covered;
-    // Pinch-zoom scroll anchor: the scrollback ratio
-    // (row/max_row) at pinch start, restored after the font
-    // change reflows the grid. _pinchActive is YES from Began
-    // until Ended/Cancelled/Failed, so a resize that lands
-    // mid-pinch does not restore early; _pinchRowsAtBegan /
-    // _pinchColsAtBegan tell the restore whether the reflow has
-    // landed yet, and _pinchEndedAt bounds a deferred restore to
-    // the reflow that follows the pinch (2 s), so a later
-    // unrelated resize never applies a stale anchor.
-    double _pinchScrollAnchorRatio;
+    // Pinch-zoom scroll anchor: the scrollback row under the
+    // pinch centre at pinch start (_pinchAnchorRow, sub-row
+    // precise) and the centre's y in view points
+    // (_pinchAnchorCentreY). After every font step's re-layout
+    // the viewport is scrolled so that same row sits under the
+    // same centre again — the content under the fingers stays
+    // put, the way a scroll view anchors a zoom to the pinch
+    // point, instead of the viewport dropping to the bottom.
+    // A ratio (row/max_row) anchored only the relative position
+    // in the scrollback, so at the bottom it restored to the
+    // bottom and the content under the fingers scrolled away.
+    // The centre is updated on every Changed, so the anchor
+    // follows the fingers as they move; the row is fixed at
+    // Began, so a drift is never baked in. _pinchActive is YES
+    // from Began until Ended/Cancelled/Failed; _pinchRowsAtBegan
+    // / _pinchColsAtBegan tell the restore whether the reflow
+    // has landed yet, and _pinchEndedAt bounds a deferred
+    // restore to the reflow that follows the pinch (2 s), so a
+    // later unrelated resize never applies a stale anchor. A
+    // scroll pan clears the anchor, so an intentional scroll
+    // after the pinch is never pulled back.
+    double _pinchAnchorRow;
+    CGFloat _pinchAnchorCentreY;
     BOOL _pinchScrollAnchorValid;
     BOOL _pinchActive;
     BOOL _pinchDidZoom;
@@ -566,11 +579,15 @@ static void TXGhosttyWriteClipboard(
     // pty the same way; TermX's reaches the guest bridge over
     // vsock (onViewportSizeChange, set by the controller).
     if (self.onViewportSizeChange) self.onViewportSizeChange(cols, rows);
-    // The grid reflowed: if a pinch ended while its font change
-    // was still in flight, this is the settle signal — restore
-    // the scroll anchor the pinch recorded (the helper no-ops
-    // while a pinch is still active).
-    if (_pinchScrollAnchorValid && !_pinchActive) [self tx_restorePinchScrollAnchor];
+    // The grid reflowed: if a pinch is in flight or ended while
+    // its font change was still in flight, this is the settle
+    // signal — re-anchor the content under the pinch centre
+    // (the helper no-ops while the grid still matches the pinch
+    // start, and drops a stale anchor after the 2 s window).
+    // It runs mid-pinch too, not only after it ends: each font
+    // step re-lays out the grid, and without the re-anchor the
+    // viewport drifts to the bottom step by step.
+    if (_pinchScrollAnchorValid) [self tx_restorePinchScrollAnchor];
 }
 
 - (void)tx_flushPendingOutput {
@@ -924,21 +941,26 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
 // off at the right edge. The size is tracked on this side (the C
 // API cannot report it) and persisted, so a new surface starts at
 // the zoomed size. Clamped to Termux's range. A pinch stops any
-// flick momentum and records the scrollback anchor at Began, so a
-// zoom does not fight a fling and the scroll position survives the
-// reflow (restored in Ended and on the resize that follows).
+// flick momentum and records the scroll anchor at Began, so a
+// zoom does not fight a fling and the content under the fingers
+// stays put (restored on every re-layout in
+// tx_restorePinchScrollAnchor, and at Ended).
 - (void)tx_handlePinch:(UIPinchGestureRecognizer *)gesture {
     if (!_surface) return;
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
             // A flick must not keep scrolling under the pinch.
             [self tx_stopScrollMomentum];
-            // Record the scroll anchor before the font moves: the
-            // scrollback ratio, which survives the row count
-            // changing with the font (a row number would not).
-            // Restored in Ended and on the reflow that follows
-            // (tx_setViewportColumns), via
-            // tx_restorePinchScrollAnchor.
+            // Settle to a row first, the way libghostty-spm
+            // settles before a hit-test: the anchor starts from
+            // a clean row-aligned viewport, so the fraction is
+            // zero and the anchor row below needs no fraction
+            // term (a font change clears the fraction anyway).
+            // Then record the anchor: the scrollback row under
+            // the pinch centre (the midpoint of the two
+            // touches), sub-row precise. The centre is the
+            // anchor point; the row is the content pinned to it.
+            [self tx_settleScrollToRow];
             _pinchActive = YES;
             _pinchDidZoom = NO;
             _pinchRowsAtBegan = _viewportRows;
@@ -946,11 +968,15 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
             _pinchEndedAt = 0;
             _pinchScrollAnchorValid = NO;
             {
+                CGPoint centre = [gesture locationInView:self];
                 ghostty_surface_smooth_scroll_s state;
                 memset(&state, 0, sizeof(state));
                 ghostty_surface_smooth_scroll(_surface, &state);
-                if (state.available && state.max_row > 0) {
-                    _pinchScrollAnchorRatio = (double)state.row / (double)state.max_row;
+                if (state.available && state.cell_height > 0) {
+                    CGFloat scale = [UIScreen mainScreen].scale;
+                    _pinchAnchorCentreY = centre.y;
+                    _pinchAnchorRow = (double)state.row +
+                        ((double)(centre.y * scale) / (double)state.cell_height);
                     _pinchScrollAnchorValid = YES;
                 }
             }
@@ -958,6 +984,13 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
             _pinchFontSize = TXTermFontSize();
             break;
         case UIGestureRecognizerStateChanged: {
+            // The anchor follows the fingers: the centre is the
+            // pinch midpoint now, while the row stays the
+            // content pinned at Began — so the viewport scrolls
+            // to keep that content under the moving centre.
+            // The row is never re-derived mid-pinch, or a drift
+            // would be baked into the anchor.
+            _pinchAnchorCentreY = [gesture locationInView:self].y;
             // Whole steps since the last call: positive to grow,
             // negative to shrink. The part of a step left over
             // stays in _pinchLastScale for the next call, so a
@@ -996,16 +1029,26 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
 }
 
 // Restore the scroll anchor recorded at pinch start, now that
-// the font change has reflowed the grid. row grows toward the
-// bottom (isScrolledToBottom: row >= max_row at the prompt), and
-// positive smooth_scroll_by moves toward the scrollback, so the
-// pixel delta is (currentRow - targetRow) * cellHeight. A
-// no-op (and the anchor is dropped) when there is no scrollback
-// to restore. Defers — leaving the anchor pending for the next
-// resize callback — while the grid still matches the pinch
-// start, i.e. the reflow has not landed yet. A pending anchor
-// older than the reflow window (2 s after the pinch ended) is
-// dropped instead of applied to an unrelated resize.
+// the font change has reflowed the grid: scroll so the anchored
+// content row sits under the pinch centre again. The centre is
+// in view points and the cell height in physical pixels, so the
+// centre's offset into the viewport is centreY * scale /
+// cellHeight rows below the viewport's first row; the target
+// first row is the anchor row minus that offset, clamped to
+// [0, max_row]. row grows toward the bottom (isScrolledToBottom:
+// row >= max_row at the prompt), and positive smooth_scroll_by
+// moves toward the scrollback, so the pixel delta is
+// (currentRow - targetRow) * cellHeight. A no-op (and the
+// anchor is dropped) when there is no scrollback to restore.
+// Defers — leaving the anchor pending for the next resize
+// callback — while the grid still matches the pinch start,
+// i.e. the reflow has not landed yet. A pending anchor older
+// than the reflow window (2 s after the pinch ended) is dropped
+// instead of applied to an unrelated resize. Runs on every
+// resize, mid-pinch included, so the content under the fingers
+// is re-anchored after each font step's re-layout instead of
+// only at the end — that is what kept the viewport dropping to
+// the bottom mid-pinch.
 - (void)tx_restorePinchScrollAnchor {
     if (!_pinchScrollAnchorValid || !_surface) return;
     if (_pinchEndedAt != 0 && CFAbsoluteTimeGetCurrent() - _pinchEndedAt > 2.0) {
@@ -1024,10 +1067,17 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
         // for the next resize callback.
         return;
     }
-    uint64_t targetRow = (uint64_t)(_pinchScrollAnchorRatio * (double)state.max_row + 0.5);
+    CGFloat scale = [UIScreen mainScreen].scale;
+    double centreRows = (double)(_pinchAnchorCentreY * scale) / (double)state.cell_height;
+    double targetRowD = _pinchAnchorRow - centreRows;
+    if (targetRowD < 0) targetRowD = 0;
+    if (targetRowD > (double)state.max_row) targetRowD = (double)state.max_row;
+    uint64_t targetRow = (uint64_t)(targetRowD + 0.5);
     if (targetRow > state.max_row) targetRow = state.max_row;
     int64_t deltaRows = (int64_t)state.row - (int64_t)targetRow;
-    _pinchScrollAnchorValid = NO;
+    // Mid-pinch the anchor stays live for the next re-layout;
+    // once the pinch is over, one restore consumes it.
+    if (!_pinchActive) _pinchScrollAnchorValid = NO;
     if (deltaRows != 0) {
         ghostty_surface_smooth_scroll_by(_surface, (double)deltaRows * (double)state.cell_height);
         _needsFrame = YES;
@@ -1060,6 +1110,10 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     switch (pan.state) {
         case UIGestureRecognizerStateBegan:
             [self tx_stopScrollMomentum];
+            // An intentional scroll after a pinch is the user's
+            // own: drop any pending pinch anchor, or the next
+            // resize would pull the viewport back to it.
+            _pinchScrollAnchorValid = NO;
             _scrollLastTranslation = CGPointZero;
             _scrollMouseRemainderPx = 0;
             _scrollLastPoint = [pan locationInView:self];
@@ -1213,9 +1267,20 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     memset(&state, 0, sizeof(state));
     ghostty_surface_smooth_scroll(_surface, &state);
     if (!state.available || state.cell_height == 0 || state.fraction == 0) return;
+    // The fraction is how far the grid is drawn higher (toward
+    // the scrollback) past a row boundary, in [0, cell height)
+    // (libghostty-spm 0022: smooth_scroll_by is positive toward
+    // the scrollback, and the fraction is the remainder of a
+    // precision scroll). To land on the nearest row boundary:
+    // a small fraction snaps back down to the row below
+    // (-fraction, toward the bottom), a large one snaps up to
+    // the next row (cell_height - fraction, toward the
+    // scrollback). The old signs were inverted — they snapped
+    // to the farther row — which is why a settle after a scroll
+    // could push the viewport a row toward the bottom.
     double settlePx = (state.fraction * 2 <= (double)state.cell_height)
-        ? state.fraction
-        : (state.fraction - (double)state.cell_height);
+        ? -state.fraction
+        : ((double)state.cell_height - state.fraction);
     if (settlePx != 0) {
         ghostty_surface_smooth_scroll_by(_surface, settlePx);
         _needsFrame = YES;
