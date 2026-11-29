@@ -18,6 +18,7 @@
 @interface TXGhosttyView () <UIGestureRecognizerDelegate>
 - (void)tx_tick;
 - (void)tx_requestFrame;
+- (void)tx_setHoveredLinkURL:(NSString *)url;
 - (void)tx_updateSublayerFrames;
 - (void)tx_setViewportColumns:(uint16_t)cols rows:(uint16_t)rows widthPx:(uint32_t)w heightPx:(uint32_t)h;
 - (void)tx_completeClipboardRead:(void *)request;
@@ -103,9 +104,43 @@ static void TXGhosttyWakeup(void *userdata) {
 
 // Actions from the terminal (title, bell, ...). The callback gets
 // no userdata, so the view is reached through the app's userdata,
-// which is the runtime config's userdata (this view).
+// which is the runtime config's userdata (this view). The bell
+// bounces to the main queue (the callback can arrive off it); the
+// link actions store directly, because the link probe calls
+// mouse_pos from the main thread and Ghostty fires the action
+// inline during that call, on the calling thread.
 static bool TXGhosttyAction(ghostty_app_t app, ghostty_target_s target, ghostty_action_s action) {
     (void)target;
+    if (action.tag == GHOSTTY_ACTION_MOUSE_OVER_LINK) {
+        // The URL under the mouse (empty when the pointer left a
+        // link). Ghostty auto-detects links in the output as it
+        // appears, so a pairing URL a tool prints is a link the
+        // moment it is printed. Stored for the link probe
+        // (linkURLAtPoint:); the tap handler shows Open/Copy for
+        // it. The action's url is a const char* owned by Ghostty,
+        // so it is copied.
+        TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
+        if (!view) return true;
+        // The action is a struct: tag plus the union in `action`.
+        const char *url = action.action.mouse_over_link.url;
+        [view tx_setHoveredLinkURL:(url && url[0] != '\0')
+            ? [NSString stringWithUTF8String:url] : nil];
+        return true;
+    }
+    if (action.tag == GHOSTTY_ACTION_OPEN_URL) {
+        // A Command-click on a link (a deliberate open gesture).
+        // Claimed so Ghostty does not fall back to its own
+        // cross-platform opener; the URL is stored for the probe
+        // and the tap handler shows Open/Copy for it instead of
+        // opening straight away, so a tap never opens a URL the
+        // user did not choose.
+        TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
+        if (!view) return true;
+        const char *url = action.action.open_url.url;
+        [view tx_setHoveredLinkURL:(url && url[0] != '\0')
+            ? [NSString stringWithUTF8String:url] : nil];
+        return true;
+    }
     if (action.tag != GHOSTTY_ACTION_RING_BELL) return false;
     TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
     if (!view) return true;
@@ -185,6 +220,23 @@ static void TXGhosttyWriteClipboard(
     BOOL _focused;
     BOOL _needsFrame; // a frame is owed (wakeup, output, resize, focus)
     CGSize _lastSizePx;
+    // The view size in points Ghostty last laid the grid out to
+    // (from the resize callback, tx_setViewportColumns:). The
+    // Metal sublayer is held at this size, not the live bounds,
+    // while a resize is in flight: Ghostty rebuilds its IOSurface
+    // asynchronously after set_size, so a layer stretched to the
+    // new bounds shows the old pixels scaled and the engine
+    // derives a wrong contentsScale from them — the visible
+    // "jump" on every layout change (libghostty-spm's
+    // syncedViewSize). Zero until the first resize callback, so
+    // the first layout still sizes the layer to the bounds (the
+    // blank-terminal fix).
+    CGSize _syncedSizePt;
+    // The URL Ghostty last reported under the mouse
+    // (mouse_over_link action), for the link probe
+    // (linkURLAtPoint:). Set by the action callback, read on the
+    // main thread right after a mouse_pos.
+    NSString *_hoveredLinkURL;
     CGFloat _pinchLastScale; // pinch-zoom: scale at the last step taken
     CGFloat _pinchFontSize;  // pinch-zoom: font size tracked on this side
     // Scrollback scrolling: the pan's last translation (the delta
@@ -224,6 +276,7 @@ static void TXGhosttyWriteClipboard(
 
 @synthesize viewportColumns = _viewportColumns;
 @synthesize viewportRows = _viewportRows;
+@synthesize surfaceBottomInset = _surfaceBottomInset;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -362,16 +415,20 @@ static void TXGhosttyWriteClipboard(
 // Push the view size (in physical pixels) into the surface. The
 // resize callback reports the grid Ghostty computed from it. The
 // grid fills the view to the bottom edge, so text can scroll
-// behind the key row and show through its glass; the Metal layer
-// is sized to the full view bounds (tx_updateSublayerFrames), so
-// the grid and the layer agree and there is no theme-background
-// strip below the grid.
+// Push the view size (in physical pixels) into the surface. The
+// resize callback reports the grid Ghostty computed from it. The
+// grid is shorter than the view by surfaceBottomInset: the view
+// is full-screen, but the grid ends above the key row, so the
+// prompt (the grid's last row) stays readable above it. The Metal
+// sublayers are sized to the synced grid size
+// (tx_updateSublayerFrames), so the strip below the grid is the
+// view's theme background, not text.
 - (void)tx_updateSize {
     if (!_surface) return;
     CGFloat scale = [UIScreen mainScreen].scale;
     CGSize size = self.bounds.size;
     uint32_t wPx = (uint32_t)lround(size.width * scale);
-    CGFloat hPt = size.height;
+    CGFloat hPt = size.height - _surfaceBottomInset;
     if (hPt < 20) hPt = 20; // never a zero or negative grid
     uint32_t hPx = (uint32_t)lround(hPt * scale);
     if (wPx == 0 || hPx == 0) return;
@@ -384,6 +441,15 @@ static void TXGhosttyWriteClipboard(
         _surfaceReady = YES;
         [self tx_flushPendingOutput];
     }
+}
+
+// The controller sets the bottom inset whenever the key row
+// moves; a size update follows at once (layoutSubviews also
+// calls tx_updateSize, which no-ops when the size is unchanged).
+- (void)setSurfaceBottomInset:(CGFloat)surfaceBottomInset {
+    if (surfaceBottomInset == _surfaceBottomInset) return;
+    _surfaceBottomInset = MAX(0, surfaceBottomInset);
+    [self tx_updateSize];
 }
 
 - (void)layoutSubviews {
@@ -407,15 +473,30 @@ static void TXGhosttyWriteClipboard(
     CGFloat scale = [UIScreen mainScreen].scale;
     self.layer.contentsScale = scale;
     self.layer.masksToBounds = YES;
-    CGRect frame = self.bounds;
+    // The sublayers are sized to the size Ghostty last laid the
+    // grid out to (_syncedSizePt, from the resize callback), not
+    // the live bounds: after set_size Ghostty rebuilds its
+    // IOSurface asynchronously, and a layer stretched to the new
+    // bounds in the meantime shows the old pixels scaled while
+    // the engine derives a wrong contentsScale from them — the
+    // visible "jump" on every layout change (libghostty-spm's
+    // syncedViewSize). Zero until the first resize callback, so
+    // the first layout still sizes the layer to the bounds (the
+    // blank-terminal fix: the layer was 0x0 until now, so the
+    // surface size Ghostty derived from it was 0x0). A frame is
+    // owed only when a sublayer's frame actually changed, so the
+    // post-render correction in tx_tick does not retrigger a draw
+    // every frame.
+    CGRect frame = (_syncedSizePt.width > 0 && _syncedSizePt.height > 0)
+        ? (CGRect){CGPointZero, _syncedSizePt} : self.bounds;
+    BOOL changed = NO;
     for (CALayer *sublayer in self.layer.sublayers) {
         if ([sublayer.delegate isKindOfClass:[UIView class]]) continue;
+        if (!CGRectEqualToRect(sublayer.frame, frame)) changed = YES;
         sublayer.frame = frame;
         sublayer.contentsScale = scale;
     }
-    // The layer was 0x0 until now, so the surface size Ghostty
-    // derived from it was 0x0: a frame is owed.
-    _needsFrame = YES;
+    if (changed) _needsFrame = YES;
 }
 
 - (void)didMoveToWindow {
@@ -454,6 +535,12 @@ static void TXGhosttyWriteClipboard(
         _needsFrame = NO;
         ghostty_surface_refresh(_surface);
         ghostty_surface_draw(_surface);
+        // Post-render correction (libghostty-spm's onPostRender):
+        // Ghostty can drift a sublayer's frame/contentsScale while
+        // drawing, so re-assert them within the same frame. This
+        // only owes a frame when a frame actually changed, so it
+        // never retriggers a draw by itself.
+        [self tx_updateSublayerFrames];
     }
 }
 
@@ -462,8 +549,23 @@ static void TXGhosttyWriteClipboard(
     if (cols == _viewportColumns && rows == _viewportRows) return;
     _viewportColumns = cols;
     _viewportRows = rows;
+    // The resize landed: this is the size Ghostty actually laid
+    // the grid out to, so the Metal sublayer may grow to it now
+    // (the synced size — see tx_updateSublayerFrames). The pixel
+    // size converts back to points at the screen scale.
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale > 0 && w > 0 && h > 0) {
+        _syncedSizePt = CGSizeMake((CGFloat)w / scale, (CGFloat)h / scale);
+        [self tx_updateSublayerFrames];
+    }
     TXLogEngine(@"Ghostty viewport: %u cols x %u rows (%u x %u px)",
                 (unsigned)cols, (unsigned)rows, (unsigned)w, (unsigned)h);
+    // The grid size changed: the guest must hear about it, or it
+    // keeps laying out for the old width and cuts text off at the
+    // right edge. Swipterm's resize callback reaches its guest
+    // pty the same way; TermX's reaches the guest bridge over
+    // vsock (onViewportSizeChange, set by the controller).
+    if (self.onViewportSizeChange) self.onViewportSizeChange(cols, rows);
     // The grid reflowed: if a pinch ended while its font change
     // was still in flight, this is the settle signal — restore
     // the scroll anchor the pinch recorded (the helper no-ops
@@ -810,19 +912,21 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     ghostty_surface_key(_surface, k);
 }
 
-// Pinch to zoom the font size, Termux's way (TerminalView.onScale):
-// the recognizer's scale is accumulated, and past a 0.9/1.1
-// threshold the font steps 2 pt, so a slow pinch still moves and a
-// fast one steps more than once. Each step goes through Ghostty's
-// increase/decrease_font_size binding action; Ghostty re-lays out
-// the grid and reflows the displayed content to the new width, so
-// it stays inside the edges instead of running past them. The size
-// is tracked on this side (the C API cannot report it) and
-// persisted, so a new surface starts at the zoomed size. Clamped
-// to Termux's range. A pinch stops any flick momentum and records
-// the scrollback anchor at Began, so a zoom does not fight a
-// fling and the scroll position survives the reflow (restored in
-// Ended and on the resize that follows).
+// Pinch to zoom the font size, Swipterm's way (libghostty-spm
+// TerminalPinchFontZoom): the pinch is read as font-size steps,
+// one step per 0.1 of scale, and the leftover part of a step stays
+// for the next call, so the zoom tracks the fingers smoothly — a
+// slow pinch moves a point at a time, a fast one steps more than
+// once. Each step goes through Ghostty's increase/decrease_font_size
+// binding action; Ghostty re-lays out the grid and the new size
+// reaches the guest through the winsize push (onViewportSizeChange),
+// so the guest reflows to the new width instead of cutting text
+// off at the right edge. The size is tracked on this side (the C
+// API cannot report it) and persisted, so a new surface starts at
+// the zoomed size. Clamped to Termux's range. A pinch stops any
+// flick momentum and records the scrollback anchor at Began, so a
+// zoom does not fight a fling and the scroll position survives the
+// reflow (restored in Ended and on the resize that follows).
 - (void)tx_handlePinch:(UIPinchGestureRecognizer *)gesture {
     if (!_surface) return;
     switch (gesture.state) {
@@ -854,22 +958,23 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
             _pinchFontSize = TXTermFontSize();
             break;
         case UIGestureRecognizerStateChanged: {
-            // One threshold crossing per step; a fast pinch can
-            // cross several in one move, so loop until the ratio
-            // is back inside the band.
-            while (YES) {
-                CGFloat ratio = gesture.scale / _pinchLastScale;
-                BOOL growing = ratio >= TXConfigPinchZoomInThreshold;
-                BOOL shrinking = ratio <= TXConfigPinchZoomOutThreshold;
-                if (!growing && !shrinking) break;
+            // Whole steps since the last call: positive to grow,
+            // negative to shrink. The part of a step left over
+            // stays in _pinchLastScale for the next call, so a
+            // slow pinch still moves and the zoom never jumps.
+            NSInteger steps = (NSInteger)((gesture.scale - _pinchLastScale) / TXConfigPinchZoomScaleStep);
+            if (steps == 0) break;
+            _pinchLastScale += (CGFloat)steps * TXConfigPinchZoomScaleStep;
+            BOOL growing = steps > 0;
+            NSInteger count = growing ? steps : -steps;
+            for (NSInteger i = 0; i < count; i++) {
                 CGFloat next = _pinchFontSize + (growing ? TXConfigPinchZoomStepPt : -TXConfigPinchZoomStepPt);
                 if (next < TXConfigTermFontSizeMin || next > TXConfigTermFontSizeMax) break;
-                const char *action = growing ? "increase_font_size:2" : "decrease_font_size:2";
+                const char *action = growing ? "increase_font_size:1" : "decrease_font_size:1";
                 if (!ghostty_surface_binding_action(_surface, action, strlen(action))) break;
                 _pinchFontSize = next;
                 TXSetTermFontSize(_pinchFontSize);
                 _pinchDidZoom = YES;
-                _pinchLastScale *= growing ? TXConfigPinchZoomInThreshold : TXConfigPinchZoomOutThreshold;
             }
             break;
         }
@@ -1266,6 +1371,25 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     if (!covered) _needsFrame = YES;
 }
 
+// Clean text for the pasteboard (Swipterm's TerminalCopyText clean):
+// trailing blanks off every line, so a copy does not carry the
+// padding a TUI draws to fill a row (a table's gutter, a status
+// line's trailing spaces). The line structure is kept — only the
+// trailing spaces and tabs go. Applied to both Copy paths (the
+// selection and the visible screen).
+static NSString *TXCleanCopiedText(NSString *text) {
+    if (text.length == 0) return text;
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *cleaned = [NSMutableArray arrayWithCapacity:lines.count];
+    NSCharacterSet *trailingBlanks = [NSCharacterSet characterSetWithCharactersInString:@" \t"];
+    for (NSString *line in lines) {
+        NSUInteger end = line.length;
+        while (end > 0 && [trailingBlanks characterIsMember:[line characterAtIndex:end - 1]]) end--;
+        [cleaned addObject:end == line.length ? line : [line substringToIndex:end]];
+    }
+    return [cleaned componentsJoinedByString:@"\n"];
+}
+
 - (NSString *)visibleScreenText {
     if (!_surface || _viewportColumns == 0 || _viewportRows == 0) return @"";
     ghostty_selection_s sel;
@@ -1289,7 +1413,7 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
                                         encoding:NSUTF8StringEncoding] ?: @"";
     }
     ghostty_surface_free_text(_surface, &text);
-    return result;
+    return TXCleanCopiedText(result);
 }
 
 - (UIPanGestureRecognizer *)scrollPanGestureRecognizer {
@@ -1324,7 +1448,7 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
                                         encoding:NSUTF8StringEncoding];
     }
     ghostty_surface_free_text(_surface, &text);
-    return result;
+    return result ? TXCleanCopiedText(result) : nil;
 }
 
 - (BOOL)isMouseCaptured {
@@ -1374,6 +1498,52 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     ghostty_surface_mouse_pos(_surface, 0, 0, mods);
     ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
     ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods);
+}
+
+- (void)clickAtPoint:(CGPoint)point {
+    if (!_surface) return;
+    ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
+    // View points: the surface converts them with the content
+    // scale (the same as the reference's sendPointerPosition).
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods);
+    _needsFrame = YES;
+}
+
+// --- Link probe (tap a URL) ---
+//
+// Ghostty auto-detects links in the output as it appears: a tool
+// printing a pairing URL (http://127.0.0.1:3773/pair#token=...) is
+// a link the moment it is printed, matched by Ghostty's link
+// regex over the line, and rendered as one. This probes the link
+// under the point the way libghostty-spm's hoveringLink does: the
+// pointer comes in from off the view (-1,-1) and leaves again,
+// because Ghostty only looks for a link when the pointer reaches
+// another cell and its apprt drops a move of under a pixel. The
+// mouse_over_link action fires inline during the mouse_pos call
+// and stores the URL in _hoveredLinkURL; it is read back right
+// after. Nil when there is no link, when the mouse is captured
+// (the guest app owns it then), or when there is no surface yet.
+// The caller (the tap handler) shows Open/Copy for a URL and
+// does the normal tap-to-focus otherwise, so a plain tap on
+// non-link text never opens anything.
+- (NSString *)linkURLAtPoint:(CGPoint)point {
+    if (!_surface) return nil;
+    if ([self isMouseCaptured]) return nil;
+    ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
+    _hoveredLinkURL = nil;
+    ghostty_surface_mouse_pos(_surface, -1, -1, mods);
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
+    NSString *url = _hoveredLinkURL;
+    ghostty_surface_mouse_pos(_surface, -1, -1, mods);
+    return url;
+}
+
+// The action callback is a C function, so it cannot touch the
+// ivar directly (it is @protected); it stores through here.
+- (void)tx_setHoveredLinkURL:(NSString *)url {
+    _hoveredLinkURL = url;
 }
 
 

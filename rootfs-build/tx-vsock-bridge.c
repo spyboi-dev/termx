@@ -29,6 +29,17 @@
  * to 10.0.2.15, so a service bound to the slirp address only
  * still answers.
  *
+ * Port 1 is a control request: set the serial console's window
+ * size (the live winsize push). The app sends 4 more bytes after
+ * the port: rows, then cols, each a big-endian uint16_t. The
+ * bridge applies TIOCSWINSZ to /dev/ttyS0 and SIGWINCHes the
+ * foreground process group, so the shell and the app in front
+ * reflow to the terminal's live size (a pinch zoom, a rotation,
+ * the keyboard showing). No reply; the app closes after writing.
+ * On fix9 and older the bridge treats port 1 as a TCP forward to
+ * 127.0.0.1:1, fails, and closes cleanly — harmless, the size
+ * simply is not applied until the image is updated.
+ *
  * Vsock port 5999: one listener handles every forwarded port, so
  * the app never needs a new guest listener per port. The bridge
  * binds VMADDR_CID_ANY, so it answers the host whatever CID the
@@ -61,6 +72,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -427,9 +439,38 @@ static int tx_scan_listening_ports(uint16_t **ports_out) {
     return (int)count;
 }
 
+/* Apply a window size to the serial console (port 1 control
+ * request): TIOCSWINSZ on /dev/ttyS0, then SIGWINCH to the
+ * foreground process group so the shell and the app in front
+ * reflow. The kernel also sends SIGWINCH on a size change, so the
+ * explicit signal is belt-and-braces. Failures are logged only;
+ * a winsize that never lands just leaves the guest at its old
+ * size. */
+static void tx_apply_winsize(uint16_t rows, uint16_t cols) {
+    if (rows == 0 || cols == 0) return;
+    int fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+    if (fd < 0) {
+        tx_log("tx-vsock-bridge: winsize: open /dev/ttyS0 failed: %s", strerror(errno));
+        return;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = rows;
+    ws.ws_col = cols;
+    if (ioctl(fd, TIOCSWINSZ, &ws) != 0) {
+        tx_log("tx-vsock-bridge: winsize: TIOCSWINSZ failed: %s", strerror(errno));
+        close(fd);
+        return;
+    }
+    pid_t pgrp = tcgetpgrp(fd);
+    if (pgrp > 0) kill(-pgrp, SIGWINCH);
+    close(fd);
+}
+
 /* One proxied connection: read the 2-byte target port, connect to
  * guest localhost, shuttle until both sides close. Port 0 is a
- * control request: list the guest's listening TCP ports. */
+ * control request: list the guest's listening TCP ports. Port 1
+ * is a control request: set the console window size. */
 static void tx_handle(int vsock_fd) {
     unsigned char port_bytes[2];
     size_t got = 0;
@@ -462,6 +503,26 @@ static void tx_handle(int vsock_fd) {
             }
         }
         free(ports);
+        close(vsock_fd);
+        return;
+    }
+    if (target_port == 1) {
+        /* Control request: set the console window size. The app
+         * sends 4 more bytes: rows, then cols, each a big-endian
+         * uint16_t. No reply; the app closes after writing. */
+        unsigned char size_bytes[4];
+        size_t got_size = 0;
+        while (got_size < sizeof(size_bytes)) {
+            ssize_t r = read(vsock_fd, size_bytes + got_size, sizeof(size_bytes) - got_size);
+            if (r <= 0) {
+                tx_close_cleanly(vsock_fd);
+                return;
+            }
+            got_size += (size_t)r;
+        }
+        uint16_t rows = (uint16_t)((size_bytes[0] << 8) | size_bytes[1]);
+        uint16_t cols = (uint16_t)((size_bytes[2] << 8) | size_bytes[3]);
+        tx_apply_winsize(rows, cols);
         close(vsock_fd);
         return;
     }

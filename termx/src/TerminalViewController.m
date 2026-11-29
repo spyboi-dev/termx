@@ -270,6 +270,16 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     BOOL _ctrlLatched;
     BOOL _altLatched;
     BOOL _shiftLatched;
+    // A double-tap on a latched modifier locks it (Swipterm's
+    // sticky keys: a locked modifier stays latched until toggled
+    // off, so it is not released by using a key). One BOOL and one
+    // last-tap time per modifier.
+    BOOL _ctrlLocked;
+    BOOL _altLocked;
+    BOOL _shiftLocked;
+    CFAbsoluteTime _ctrlLastTapAt;
+    CFAbsoluteTime _altLastTapAt;
+    CFAbsoluteTime _shiftLastTapAt;
     UIStackView *_secondaryRow;
     UIScrollView *_fnRow;
     NSLayoutConstraint *_toolbarBottom;
@@ -283,6 +293,11 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIEditMenuInteraction *_selectionMenuInteraction;
     CGPoint _selectionMenuPoint;
     BOOL _selectionDragActive;
+    // Tap-a-link: the URL the tap found under the finger, for the
+    // link menu (Open/Copy). Set by tx_showLinkMenuForURL: just
+    // before the menu is presented, read by the edit-menu delegate
+    // when the configuration's identifier is @"termx-link".
+    NSString *_linkMenuURL;
     // Edge fades (the scroll edge effect): the fade strips at
     // the top and bottom of the terminal, where scrolling text
     // disappears into the fade instead of being cut sharply.
@@ -478,6 +493,20 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         if (![strongSelf tx_hapticsEnabled]) return;
         [strongSelf->_bellHaptic impactOccurred];
         [strongSelf->_bellHaptic prepare];
+    };
+    // The grid size changed — a pinch zoom, a rotation, the
+    // keyboard showing: push it to the guest, so bash/vim/t3 reflow
+    // to the new width instead of laying out for the old one and
+    // cutting text off at the right edge. Swipterm's resize callback
+    // reaches its guest pty the same way; TermX's goes over vsock
+    // to the guest bridge (KernEngine pushWinsizeRows:cols:, fix10
+    // applies it to ttyS0 with TIOCSWINSZ and SIGWINCH). The proxy
+    // coalesces rapid resizes to the latest size and no-ops while
+    // the guest is down. The callback fires on the main thread; the
+    // push is safe from any thread. Note the order: the callback
+    // gives (cols, rows), the push takes (rows, cols).
+    _output.onViewportSizeChange = ^(uint16_t cols, uint16_t rows) {
+        [engine pushWinsizeRows:rows cols:cols];
     };
     [self.view addSubview:_output];
 
@@ -767,13 +796,13 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         // from the very top (y=0, under the status bar and behind
         // the floating top buttons) to the very bottom (behind
         // the key row and the keyboard), so the text can scroll
-        // up behind the top buttons to the top edge and down
-        // behind the key row. The top buttons and the key row
-        // float over it; they do not shrink it. The grid fills
-        // the view to the bottom edge, so the scrollback goes
-        // behind the key row and shows through its glass; the
-        // prompt, on the grid's last row, sits behind the key
-        // row at rest, visible through the glass (dimmed).
+        // up behind the top buttons to the top edge. The top
+        // buttons and the key row float over it. The view is
+        // full-screen, but the grid ends above the key row
+        // (surfaceBottomInset, set from the toolbar's top in
+        // viewDidLayoutSubviews), so the prompt, on the grid's
+        // last row, stays readable above it instead of sitting
+        // behind the key row.
         [_output.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [_output.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_output.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
@@ -1412,7 +1441,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 - (NSUInteger)tx_bootPromptRow {
     CGFloat safeTop = self.view.safeAreaInsets.top;
     CGFloat targetY = safeTop + 60;
-    CGFloat gridHeight = _output.bounds.size.height;
+    CGFloat gridHeight = _output.bounds.size.height - _output.surfaceBottomInset;
     uint16_t rows = _output.viewportRows;
     CGFloat rowHeight;
     if (rows > 0 && gridHeight > 0) {
@@ -1537,9 +1566,10 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
             // below the top chrome (tx_bootPromptRow, computed
             // from the live row height). The surface stays
             // full-screen, so the scrollback still scrolls behind
-            // the top buttons and behind the key row; only the
-            // cursor's starting row moves. The log itself is not
-            // lost: it stays in guest.log and engine.log.
+            // the top buttons; the grid ends above the key row,
+            // so only the cursor's starting row moves. The log
+            // itself is not lost: it stays in guest.log and
+            // engine.log.
             NSUInteger promptRow = [strongSelf tx_bootPromptRow];
             NSString *seq = promptRow > 0
                 ? [NSString stringWithFormat:@"\x1B[2J\x1B[3J\x1B[H\x1B[%luB", (unsigned long)promptRow]
@@ -1577,9 +1607,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [_output setFocused:NO];
     // Leaving the screen clears transient input state: latched
     // modifiers (their teal tint would otherwise survive unseen),
+    // including a lock (a locked modifier is a deliberate hold, but
+    // it is invisible once the screen is gone, so it goes too),
     // the arrow repeat, an in-flight paste, and a selection
     // autoscroll.
     [self stopKeyRepeat];
+    _ctrlLocked = NO;
+    _altLocked = NO;
+    _shiftLocked = NO;
     [self releaseCtrl];
     [self releaseAlt];
     [self releaseShift];
@@ -1673,18 +1708,23 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (UIButton *)keyButton:(NSString *)title {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    // A plain key, not a glass key: the toolbar behind it is the
-    // one glass surface, and a glass button on glass doubled the
-    // ring. The key is a tinted icon or a single glyph inside a
-    // plain configuration — never a word. Text labels have
+    // A circular glass key, the send button's shape: one glass
+    // circle, the same diameter for every key, with an icon or a
+    // single glyph inside — never a word. Text labels have
     // different widths, which is why the keys came out different
-    // sizes and "more" wrapped, then truncated. The foreground
-    // follows the terminal theme (black glyphs on a Light theme,
-    // white on dark — see tx_chromeForegroundColor). The Ctrl/Alt
-    // latch still reads: setToggle tints the key teal through the
-    // configuration's baseBackgroundColor, with a border as the
-    // second cue.
-    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    // sizes and "more" wrapped, then truncated. The system draws
+    // the icon over its own glass and gives the press response,
+    // so a key never renders as an empty circle. The rounded glass
+    // keys are the look the user asked for back (the bug-hunt pass
+    // made them plain glyphs on the toolbar's glass and he called
+    // that out), so the glass stays even though the toolbar behind
+    // them is glass too. The foreground stays theme-aware (black
+    // glyphs on a Light theme, white on dark — see
+    // tx_chromeForegroundColor), so the keys read on every theme.
+    // The Ctrl/Alt latch still reads: setToggle tints the glass
+    // teal through the configuration's baseBackgroundColor, with
+    // a border as the second cue.
+    UIButtonConfiguration *config = [UIButtonConfiguration glassButtonConfiguration];
     UIImage *icon = TXKeyIconForTitle(title);
     NSString *glyph = nil;
     if (icon) {
@@ -1944,23 +1984,25 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     _repeatButton = nil;
 }
 
-- (void)setToggle:(UIButton *)button on:(BOOL)on {
+- (void)setToggle:(UIButton *)button on:(BOOL)on locked:(BOOL)locked {
     // The toggle state lives on `selected`. The visual is a tint
     // on the plain configuration: teal when latched, no tint when
     // not. Tint alone is not the whole cue: a latched key also
     // gets a 1.5 pt border, so the state does not depend on color
-    // alone. On a Light theme the latch is a darker teal (#0F766E):
-    // the standard teal is 2.6:1 on white. VoiceOver reads the
-    // value as On/Off.
+    // alone. A locked key (double-tap, see onCtrl) gets a thicker
+    // 2.5 pt border, so latched and locked read differently. On a
+    // Light theme the latch is a darker teal (#0F766E): the
+    // standard teal is 2.6:1 on white. VoiceOver reads the value
+    // as On, Locked, or Off.
     button.selected = on;
     UIButtonConfiguration *config = [button.configuration copy];
     config.baseBackgroundColor = on ? [self tx_latchColor] : nil;
     button.configuration = config;
     button.layer.cornerRadius = [self keyCircleDiameter] / 2;
-    button.layer.borderWidth = on ? 1.5 : 0;
+    button.layer.borderWidth = on ? (locked ? 2.5 : 1.5) : 0;
     button.layer.borderColor = [[self tx_chromeForegroundColor] colorWithAlphaComponent:0.6].CGColor;
     button.clipsToBounds = YES;
-    button.accessibilityValue = on ? @"On" : @"Off";
+    button.accessibilityValue = locked ? @"Locked" : (on ? @"On" : @"Off");
 }
 
 #pragma mark - Sessions (top buttons / sidebar)
@@ -2747,44 +2789,80 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 #pragma mark - Actions
 
-// The toggles: tap to latch, tap again (or use it) to release. The
-// release paths in sendGhosttyKey/sendBackspace/onPaste and the
-// typing delegate use releaseCtrl/releaseAlt/releaseShift below, not
-// these — these are the button actions, and they also give the haptic.
+// The toggles: tap to latch, tap again (or use it) to release. A
+// double-tap on a latched key locks it (Swipterm's sticky keys:
+// the lock survives using a key and only a tap releases it), so a
+// modifier can be held across many keys. The release paths in
+// sendGhosttyKey/sendBackspace/onPaste and the typing delegate use
+// releaseCtrl/releaseAlt/releaseShift below, not these — these are
+// the button actions, and they also give the haptic.
 - (void)onCtrl {
-    _ctrlLatched = !_ctrlLatched;
-    [self setToggle:_ctrlButton on:_ctrlLatched];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_ctrlLocked) {
+        _ctrlLocked = NO;
+        _ctrlLatched = NO;
+        [self setToggle:_ctrlButton on:NO locked:NO];
+    } else if (_ctrlLatched && now - _ctrlLastTapAt < 0.35) {
+        _ctrlLocked = YES;
+        [self setToggle:_ctrlButton on:YES locked:YES];
+    } else {
+        _ctrlLatched = !_ctrlLatched;
+        [self setToggle:_ctrlButton on:_ctrlLatched locked:NO];
+    }
+    _ctrlLastTapAt = now;
     [self keyHaptic];
 }
 
 - (void)releaseCtrl {
-    if (!_ctrlLatched) return;
+    if (!_ctrlLatched || _ctrlLocked) return;
     _ctrlLatched = NO;
-    [self setToggle:_ctrlButton on:NO];
+    [self setToggle:_ctrlButton on:NO locked:NO];
 }
 
 - (void)onShift {
-    _shiftLatched = !_shiftLatched;
-    [self setToggle:_shiftButton on:_shiftLatched];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_shiftLocked) {
+        _shiftLocked = NO;
+        _shiftLatched = NO;
+        [self setToggle:_shiftButton on:NO locked:NO];
+    } else if (_shiftLatched && now - _shiftLastTapAt < 0.35) {
+        _shiftLocked = YES;
+        [self setToggle:_shiftButton on:YES locked:YES];
+    } else {
+        _shiftLatched = !_shiftLatched;
+        [self setToggle:_shiftButton on:_shiftLatched locked:NO];
+    }
+    _shiftLastTapAt = now;
     [self keyHaptic];
 }
 
 - (void)releaseShift {
-    if (!_shiftLatched) return;
+    if (!_shiftLatched || _shiftLocked) return;
     _shiftLatched = NO;
-    [self setToggle:_shiftButton on:NO];
+    [self setToggle:_shiftButton on:NO locked:NO];
 }
 
 - (void)onAlt {
-    _altLatched = !_altLatched;
-    [self setToggle:_altButton on:_altLatched];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_altLocked) {
+        _altLocked = NO;
+        _altLatched = NO;
+        [self setToggle:_altButton on:NO locked:NO];
+    } else if (_altLatched && now - _altLastTapAt < 0.35) {
+        _altLocked = YES;
+        [self setToggle:_altButton on:YES locked:YES];
+    } else {
+        _altLatched = !_altLatched;
+        [self setToggle:_altButton on:_altLatched locked:NO];
+    }
+    _altLastTapAt = now;
     [self keyHaptic];
 }
 
 - (void)releaseAlt {
-    if (!_altLatched) return;
+    if (!_altLatched || _altLocked) return;
     _altLatched = NO;
-    [self setToggle:_altButton on:NO];
+    [self setToggle:_altButton on:NO locked:NO];
 }
 
 - (void)onMore {
@@ -2794,17 +2872,17 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // scroll API, and the viewport cannot hold the prompt above
     // the toolbar (see TXGhosttyView.h) — accepted as designed.
     _secondaryRow.hidden = !_secondaryRow.hidden;
-    [self setToggle:_moreButton on:!_secondaryRow.hidden];
+    [self setToggle:_moreButton on:!_secondaryRow.hidden locked:NO];
     [self keyHaptic];
     if (_secondaryRow.hidden && !_fnRow.hidden) {
         _fnRow.hidden = YES;
-        [self setToggle:_fnButton on:NO];
+        [self setToggle:_fnButton on:NO locked:NO];
     }
 }
 
 - (void)onFn {
     _fnRow.hidden = !_fnRow.hidden;
-    [self setToggle:_fnButton on:!_fnRow.hidden];
+    [self setToggle:_fnButton on:!_fnRow.hidden locked:NO];
     [self keyHaptic];
 }
 
@@ -2967,9 +3045,31 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // Tap the terminal to focus the keyboard. A tap anywhere also
 // clears a selection (and dismisses its menu), so tapping away
-// from selected text is how the selection goes away.
+// from selected text is how the selection goes away. A tap on a
+// detected link offers Open/Copy instead: Ghostty auto-detects
+// links in the output as they appear, so a pairing URL a tool
+// prints is a link the moment it is printed, and the tap probes
+// the point for one. A plain tap on non-link text never opens
+// anything, and a tap never opens a URL the user did not choose —
+// the menu opens, the user picks. A long press still selects text
+// (the tap recognizer requires the long press to fail), so the
+// two gestures never fight.
 - (void)onTapTerminal:(UITapGestureRecognizer *)tap {
-    (void)tap;
+    CGPoint point = [tap locationInView:_output];
+    NSString *url = [_output linkURLAtPoint:point];
+    if (url.length > 0) {
+        [self tx_showLinkMenuForURL:url atPoint:point];
+        return;
+    }
+    // No link: a plain tap. Clear the selection, dismiss the menu,
+    // and focus the keyboard. When the mouse is captured (a TUI is
+    // running and wants clicks), the tap also sends the terminal
+    // click at the point first, so the app sees click-to-move
+    // (Swipterm's tap rule: the click goes to the terminal before
+    // the keyboard is toggled). In the shell the mouse is not
+    // captured, so no click is sent and the tap just focuses.
+    _linkMenuURL = nil;
+    if ([_output isMouseCaptured]) [_output clickAtPoint:point];
     if ([_output hasSelection]) [_output clearSelection];
     [_selectionMenuInteraction dismissMenu];
     [_input becomeFirstResponder];
@@ -3014,6 +3114,57 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [_selectionMenuInteraction presentEditMenuWithConfiguration:config];
 }
 
+// Show the link menu at the point, with Open and Copy for the URL
+// the tap found. The anchor is clamped the same way as the
+// selection menu, so it never sits under the key row, the keyboard,
+// or the status bar. The URL is kept in _linkMenuURL for the
+// edit-menu delegate, which builds the menu when the
+// configuration's identifier is @"termx-link".
+- (void)tx_showLinkMenuForURL:(NSString *)url atPoint:(CGPoint)point {
+    _linkMenuURL = [url copy];
+    CGFloat minY = self.view.safeAreaInsets.top + 8;
+    CGFloat maxY = self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 8;
+    if (_toolbar) maxY = MIN(maxY, CGRectGetMinY(_toolbar.frame) - 8);
+    point.y = MAX(minY, MIN(point.y, maxY));
+    point.x = MAX(8, MIN(point.x, self.view.bounds.size.width - 8));
+    _selectionMenuPoint = point;
+    UIEditMenuConfiguration *config = [UIEditMenuConfiguration
+        configurationWithIdentifier:@"termx-link"
+                        sourcePoint:point];
+    [_selectionMenuInteraction presentEditMenuWithConfiguration:config];
+}
+
+// The link menu: Open and Copy. Open only for http/https — a file
+// path is also a link to Ghostty's regex, and opening one in a
+// browser is meaningless, so it gets Copy only (Swipterm's
+// plain-tap carve-out). Copy is offered for any URL.
+- (UIMenu *)tx_linkMenu {
+    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+    NSString *urlString = _linkMenuURL ?: @"";
+    NSURL *url = [NSURL URLWithString:urlString];
+    NSString *scheme = url.scheme.lowercaseString;
+    if (url && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+        UIAction *open = [UIAction actionWithTitle:@"Open"
+                                             image:[UIImage systemImageNamed:@"safari"]
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+            (void)action;
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        }];
+        [actions addObject:open];
+    }
+    UIAction *copy = [UIAction actionWithTitle:@"Copy"
+                                         image:[UIImage systemImageNamed:@"doc.on.doc"]
+                                    identifier:nil
+                                       handler:^(__kindof UIAction *action) {
+        (void)action;
+        [UIPasteboard generalPasteboard].string = urlString;
+        [self keyHaptic];
+    }];
+    [actions addObject:copy];
+    return [UIMenu menuWithChildren:actions];
+}
+
 - (void)onLongPressTerminal:(UILongPressGestureRecognizer *)press {
     CGPoint point = [press locationInView:_output];
     switch (press.state) {
@@ -3054,7 +3205,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             // Near the top/bottom edge, keep extending at the edge
             // while the finger holds there, so the selection
             // autoscrolls instead of stopping at the viewport.
-            CGFloat height = _output.bounds.size.height;
+            // The bottom edge is the grid's bottom (the view
+            // height minus the bottom inset), not the view's
+            // bottom: the grid ends above the key row.
+            CGFloat height = _output.bounds.size.height - _output.surfaceBottomInset;
             if (point.y < 60) {
                 [self tx_startSelectionAutoscroll:-1];
             } else if (point.y > height - 60) {
@@ -3104,7 +3258,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         [self tx_stopSelectionAutoscroll];
         return;
     }
-    CGFloat height = _output.bounds.size.height;
+    CGFloat height = _output.bounds.size.height - _output.surfaceBottomInset;
     CGPoint point = _selectionDragPoint;
     point.y = (_selectionAutoscrollDirection < 0) ? 20 : height - 20;
     [_output extendSelectionToPoint:point];
@@ -3123,7 +3277,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction
            menuForConfiguration:(UIEditMenuConfiguration *)configuration {
     (void)interaction;
-    (void)configuration;
+    // A link menu (Open/Copy for the URL the tap found), not the
+    // selection menu. The URL was kept in _linkMenuURL by
+    // tx_showLinkMenuForURL: just before presenting. The
+    // identifier is id<NSObject>, so cast it to NSString first.
+    NSString *identifier = (NSString *)configuration.identifier;
+    if ([identifier isEqualToString:@"termx-link"] && _linkMenuURL.length > 0) {
+        return [self tx_linkMenu];
+    }
     NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
     if ([_output hasSelection]) {
         UIAction *copy = [UIAction actionWithTitle:@"Copy"
@@ -3287,6 +3448,20 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // width. While open the constant stays 0.
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // The grid ends at the key row: the surface's bottom inset is
+    // the distance from the view's bottom to the toolbar's top.
+    // The view itself is full-screen (its layer covers the whole
+    // screen), so only the grid is shortened, and the prompt (the
+    // grid's last row) stays readable above the key row instead of
+    // sitting behind it. Updated on every layout, so the grid
+    // tracks the toolbar while the keyboard animates (the toolbar
+    // moves, the inset follows, the surface resizes with it). The
+    // setter no-ops when the size is unchanged.
+    if (_toolbar) {
+        CGFloat toolbarTop = CGRectGetMinY(_toolbar.frame);
+        CGFloat inset = MAX(0, self.view.bounds.size.height - toolbarTop);
+        _output.surfaceBottomInset = inset;
+    }
     if (!_sidebarVisible && _sidebarLeadingConstraint) {
         CGFloat sidebarWidth = self.view.bounds.size.width;
         if (sidebarWidth > 0) _sidebarLeadingConstraint.constant = -sidebarWidth;
@@ -3316,6 +3491,16 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_guestStatusLabel.hidden = YES;
             [self->_input becomeFirstResponder];
+            // The guest is up and the proxy is running (KernEngine
+            // starts it before calling the delegate), so push the
+            // current grid size: a resize that fired while the guest
+            // was still booting was dropped, and the guest would
+            // otherwise lay out for its boot default until the next
+            // resize.
+            if (self->_output.viewportColumns > 0 && self->_output.viewportRows > 0) {
+                [self->_engine pushWinsizeRows:self->_output.viewportRows
+                                          cols:self->_output.viewportColumns];
+            }
         });
         return;
     }
@@ -3667,12 +3852,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 #pragma mark - Keyboard
 
 - (void)keyboardWillChange:(NSNotification *)note {
-    // The keyboard showing or hiding moves the toolbar; the
-    // terminal's grid does not resize with it (the surface is
-    // the full view height now, so the grid is stable and the
-    // prompt stays where it is, behind the key row, visible
-    // through its glass). The view itself is full-screen and
-    // never moves — only the toolbar rides up and down.
+    // The keyboard showing or hiding moves the toolbar, and the
+    // grid resizes with it: the bottom inset is the distance from
+    // the view's bottom to the toolbar's top (set in
+    // viewDidLayoutSubviews), so the toolbar rides up, the inset
+    // grows, and the surface reflows to the shorter grid — the
+    // prompt stays above the key row throughout. The view itself
+    // is full-screen and never moves — only the toolbar rides up
+    // and down.
     CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect inView = [self.view convertRect:end fromView:nil];
     // The toolbar is anchored to the safe-area bottom, but the

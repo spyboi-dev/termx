@@ -51,14 +51,15 @@
 #define TXConfigPasteChunkBytes 1024
 #define TXConfigReplayChunkBytes 1024
 
-// Pinch to zoom, Termux's values (TerminalView.onScale): the
-// recognizer's scale is accumulated, and past a 0.9/1.1 threshold
-// the font steps 2 pt, so a slow pinch still moves and a fast one
-// steps more than once. The threshold, not a dead zone, absorbs
-// recognizer jitter.
-#define TXConfigPinchZoomInThreshold 1.1
-#define TXConfigPinchZoomOutThreshold 0.9
-#define TXConfigPinchZoomStepPt 2.0
+// Pinch to zoom, Swipterm's values (libghostty-spm
+// TerminalPinchFontZoom): the pinch is read as font-size steps,
+// one step per 0.1 of scale, kept inside the gesture's own range,
+// so a slow pinch moves a point at a time and a fast one steps
+// more than once. The leftover part of a step stays for the next
+// call, so the zoom tracks the fingers smoothly instead of
+// jumping 2 pt at a 0.9/1.1 threshold the way Termux's did.
+#define TXConfigPinchZoomScaleStep 0.1
+#define TXConfigPinchZoomStepPt 1.0
 
 // Key rows: every row (Fn, secondary, primary) is this tall.
 // 42 pt matches the iOS keyboard's own key height, so the

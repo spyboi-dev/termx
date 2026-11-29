@@ -37,6 +37,10 @@
 // user adds any other port from the About screen.
 #define TX_LOCALHOST_DEFAULT_PORTS 3000, 3773, 4096, 5000, 8000, 8080, 8888
 
+// Forward declaration: defined below with the proxied-connection
+// helpers. The winsize push (sendWinsizeLocked) uses it.
+static BOOL TXWriteAll(int fd, const void *buf, size_t len);
+
 static NSString * const kTXLocalhostPortsDefaultsKey = @"termx.localhostPorts";
 
 @interface TXLocalhostProxy () {
@@ -50,6 +54,15 @@ static NSString * const kTXLocalhostPortsDefaultsKey = @"termx.localhostPorts";
     // The 1 s poll timer, live only while the proxy runs.
     dispatch_source_t _pollTimer;
     BOOL _running;
+    // Live winsize push: the latest grid size to send, the size of
+    // the send in flight, and whether one is in flight. Accessed
+    // only on _queue. Rapid resizes (a pinch zoom stepping the font)
+    // overwrite the pending size, so only the latest is ever sent.
+    uint16_t _winsizePendingRows;
+    uint16_t _winsizePendingCols;
+    uint16_t _winsizeSentRows;
+    uint16_t _winsizeSentCols;
+    BOOL _winsizeSending;
 }
 @end
 
@@ -142,6 +155,85 @@ static NSString * const kTXLocalhostPortsDefaultsKey = @"termx.localhostPorts";
     dispatch_async(_queue, ^{
         [self stopLocked];
         TXLogEngine(@"Localhost proxy: stopped");
+    });
+}
+
+// Push the terminal's grid size to the guest (the live winsize
+// push). A port-1 control request: 2 bytes, big-endian, the control
+// port 1, then the rows and cols, 2 bytes each, big-endian. No
+// reply: the bridge applies it and closes. Best-effort and
+// coalesced: rapid resizes overwrite the pending size, so only the
+// latest is ever sent, and a send in flight is followed by one more
+// send for the newest size instead of queueing. A no-op while the
+// proxy is stopped (the guest is not up). Safe to call from any
+// thread. A bridge that does not know port 1 yet (fix9 and older)
+// just fails the forward to TCP port 1 and closes, which is
+// harmless — the size simply is not applied until the image is
+// updated (fix10).
+- (void)sendWinsizeRows:(uint16_t)rows cols:(uint16_t)cols {
+    dispatch_async(_queue, ^{
+        if (!self->_running) return;
+        self->_winsizePendingRows = rows;
+        self->_winsizePendingCols = cols;
+        if (!self->_winsizeSending) {
+            self->_winsizeSending = YES;
+            [self sendWinsizeLocked];
+        }
+    });
+}
+
+// On _queue. Sends the pending size on a background queue (the
+// vsock connect can block), then loops while a newer size arrived
+// during the send, or clears the sending flag.
+- (void)sendWinsizeLocked {
+    uint16_t rows = _winsizePendingRows;
+    uint16_t cols = _winsizePendingCols;
+    _winsizeSentRows = rows;
+    _winsizeSentCols = cols;
+    const kernarium_runtime_api *api = _api;
+    __weak TXLocalhostProxy *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        TXLocalhostProxy *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (api && api->connect_vsock) {
+            int vsockFD = -1;
+            for (int attempt = 0; attempt < TX_LOCALHOST_VSOCK_RETRIES; attempt++) {
+                vsockFD = api->connect_vsock(TX_LOCALHOST_BRIDGE_VSOCK_PORT,
+                                             TX_LOCALHOST_VSOCK_TIMEOUT_MS);
+                if (vsockFD >= 0) break;
+                if (vsockFD == -ECONNREFUSED && attempt + 1 < TX_LOCALHOST_VSOCK_RETRIES) {
+                    struct timespec ts = {0, TX_LOCALHOST_VSOCK_RETRY_DELAY_MS * 1000 * 1000};
+                    nanosleep(&ts, NULL);
+                    continue;
+                }
+                break;
+            }
+            if (vsockFD >= 0) {
+                unsigned char req[6] = {
+                    0, 1,
+                    (unsigned char)((rows >> 8) & 0xff),
+                    (unsigned char)(rows & 0xff),
+                    (unsigned char)((cols >> 8) & 0xff),
+                    (unsigned char)(cols & 0xff),
+                };
+                TXWriteAll(vsockFD, req, sizeof(req));
+                close(vsockFD);
+            }
+        }
+        dispatch_async(strongSelf->_queue, ^{
+            TXLocalhostProxy *s = weakSelf;
+            if (!s) return;
+            if (!s->_running) {
+                s->_winsizeSending = NO;
+                return;
+            }
+            if (s->_winsizePendingRows != s->_winsizeSentRows ||
+                s->_winsizePendingCols != s->_winsizeSentCols) {
+                [s sendWinsizeLocked];
+            } else {
+                s->_winsizeSending = NO;
+            }
+        });
     });
 }
 

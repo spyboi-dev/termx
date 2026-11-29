@@ -61,6 +61,23 @@ NS_ASSUME_NONNULL_BEGIN
 // Stop all listeners. In-flight proxied connections are closed.
 - (void)stop;
 
+// Push the terminal's grid size to the guest, so the guest's
+// programs lay out for it. Swipterm's resize callback reaches its
+// guest pty the same way; TermX has no pty (the guest is a
+// separate Linux VM on serial console ttyS0), so the size goes
+// over vsock to the guest bridge instead: a port-1 control request
+// (2 bytes, big-endian, the control port 1), then the rows and
+// cols (2 bytes each, big-endian). The bridge (fix10) applies it
+// to ttyS0 with TIOCSWINSZ and sends SIGWINCH to the foreground
+// process group, so bash/vim/t3 reflow. Best-effort and
+// coalesced: rapid resizes (a pinch zoom stepping the font) send
+// only the latest size, and a bridge that does not know port 1
+// yet (fix9 and older) just fails the forward to TCP port 1 and
+// closes, which is harmless — the size simply is not applied
+// until the image is updated. A no-op while the proxy is stopped
+// (the guest is not up). Safe to call from any thread.
+- (void)sendWinsizeRows:(uint16_t)rows cols:(uint16_t)cols;
+
 @property (nonatomic, readonly) BOOL running;
 @property (nonatomic, readonly, copy) NSArray<NSNumber *> *ports;
 // The ports the guest is currently listening on, as last polled

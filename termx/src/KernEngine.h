@@ -196,6 +196,16 @@ extern NSString* const kTermXStateChanged;
 - (void)bootOnView:(MTKView*)view;
 - (void)stopGuest;
 
+// Push the terminal's grid size to the guest (the live winsize
+// push): the guest's programs lay out for it, so a pinch zoom, a
+// rotation, or the keyboard showing reflows instead of cutting
+// text off at the right edge. Forwards to the localhost proxy
+// (TXLocalhostProxy sendWinsizeRows:cols:), which sends it over
+// vsock to the guest bridge; fix10 applies it to ttyS0 with
+// TIOCSWINSZ and SIGWINCH. A no-op when the guest is not up.
+// Safe to call from any thread.
+- (void)pushWinsizeRows:(uint16_t)rows cols:(uint16_t)cols;
+
 // Restart the localhost proxy with the currently configured ports
 // (TXLocalhostProxy +configuredPorts). A no-op when the guest is not
 // up: the proxy starts with the new list on the next boot. Called

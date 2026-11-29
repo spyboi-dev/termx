@@ -2117,6 +2117,12 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
     }
 }
 
+- (void)pushWinsizeRows:(uint16_t)rows cols:(uint16_t)cols {
+    TXLocalhostProxy *proxy = self.localhostProxy;
+    if (!proxy) return;
+    [proxy sendWinsizeRows:rows cols:cols];
+}
+
 - (void)restartLocalhostProxy {
     // Only the up-states run the proxy; when the guest is not up
     // there is nothing to restart, and the next boot starts it

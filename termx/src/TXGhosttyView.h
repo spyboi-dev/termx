@@ -38,6 +38,16 @@
 // The controller sets this to the haptic.
 @property (nonatomic, copy) void (^onBell)(void);
 
+// Fired on the main thread when Ghostty reports a new grid size
+// (the receive_resize callback, via tx_setViewportColumns:). The
+// controller forwards it to the guest as a live winsize push, the
+// way Swipterm's resize callback reaches its guest pty: every
+// grid resize — a pinch zoom changing the font size, a rotation,
+// the keyboard showing — sends the new rows/cols to the guest
+// bridge, so bash/vim/t3 reflow instead of laying out for the old
+// width and cutting text off at the right edge.
+@property (nonatomic, copy) void (^onViewportSizeChange)(uint16_t cols, uint16_t rows);
+
 // The viewport Ghostty last reported via receive_resize: the grid
 // size the guest's programs should lay out for. 0 until the first
 // resize (the surface has not been sized yet).
@@ -83,22 +93,27 @@
 // persisted, like the pinch zoom.
 - (void)setFontSize:(CGFloat)size;
 
-// The grid fills the view to the bottom edge, so text can scroll
-// behind the key row and show through its glass. There used to be
-// a surfaceBottomInset that cut the grid off above the key row so
-// the prompt stayed readable; it is gone, because with the grid
-// cut off no text could ever go behind the key row (the user's
-// screenshot: text ended sharp at the key row's top edge). The
-// trade-off, stated plainly: Ghostty's viewport cannot show empty
-// space below the last row — the smooth-scroll position is clamped
-// to the grid and the fraction is forced to zero at the bottom
-// (Patches/ghostty/0022) — so no scroll offset can hold the prompt
-// above the key row at rest. With the grid full-height the prompt
-// sits on the grid's last row, behind the key row, and is visible
-// through the glass there (dimmed), not above it. Holding the
-// prompt above the key row while text goes behind it would need a
-// viewport bottom inset in Ghostty itself (a libghostty change),
-// not an app-side offset.
+// The grid ends above the key row by this many points, so the
+// prompt (the grid's last row) stays readable above it instead of
+// sitting behind the key row. This was removed in 8d9ebc3 so text
+// could scroll behind the key row and show through its glass, but
+// the prompt at rest then sits on the grid's last row behind the
+// key row — cut off, not just dimmed — and a pinch zoom that
+// reflows the grid lands the prompt there with no way back, because
+// Ghostty's viewport cannot show empty space below the last row
+// (the smooth-scroll position is clamped to the grid and the
+// fraction is forced to zero at the bottom, Patches/ghostty/0022).
+// Holding the prompt above the key row while text goes behind it
+// would need a viewport bottom inset in Ghostty itself (a
+// libghostty change, which the user declined); with stock Ghostty
+// the app-side inset is the only way the prompt is visible at
+// rest. The trade-off is stated plainly: with the inset, no text
+// goes behind the key row at all — the scrollback ends above it,
+// and the bottom fade is a scroll edge effect there, not a
+// see-through strip. The controller sets it from the toolbar's
+// top in viewDidLayoutSubviews, so the grid tracks the key row
+// while the keyboard animates.
+@property (nonatomic) CGFloat surfaceBottomInset;
 
 // Whether the viewport is at the bottom of the scrollback (the
 // prompt is on screen). YES when there is no scrollback to
@@ -147,6 +162,21 @@
 // onLongPressTerminal:.
 - (void)stopScrollMomentum;
 
+// The URL of the link under the point, or nil when there is none.
+// Ghostty auto-detects links in the output as it appears — a tool
+// printing a pairing URL (http://127.0.0.1:3773/pair#token=...)
+// becomes a link the moment it is printed, no tap needed first —
+// and reports the link under the mouse through the mouse_over_link
+// action. This probes it the way libghostty-spm's hoveringLink
+// does: the pointer comes in from off the view (-1,-1) and leaves
+// again, because Ghostty only looks for a link when the pointer
+// reaches another cell and its apprt drops a move of under a
+// pixel. A no-op (nil) while the mouse is captured: the guest app
+// owns the mouse then, and a probe would move its pointer. View
+// points, like selectWordAtPoint: (the surface converts them with
+// the content scale).
+- (NSString *)linkURLAtPoint:(CGPoint)point;
+
 // Text selection, Ghostty's native mouse selection. The highlight
 // is rendered by Ghostty itself in the Metal layer, so it matches
 // the terminal and follows the scrollback; there is no UIKit
@@ -181,5 +211,11 @@
 // the C API, so the selection simply stays until the guest
 // releases the mouse.
 - (void)clearSelection;
+// A single click at the point (Swipterm's tap rule: the tap sends
+// the terminal click before the keyboard is toggled, so a TUI
+// sees click-to-move). The caller gates it on the mouse being
+// captured, so a tap in the shell does not send a stray click;
+// while the mouse is captured the click reaches the guest app.
+- (void)clickAtPoint:(CGPoint)point;
 
 @end
