@@ -63,6 +63,7 @@
 - (void)tx_applyAccessibilityDisplaySettings;
 - (void)tx_updateTerminalAccessibilityValue;
 - (void)tx_updateSidebarCompactLayout;
+- (void)tx_logSidebarState:(NSString *)label;
 - (BOOL)tx_hapticsEnabled;
 - (void)tx_repositionBootPromptIfNeeded;
 - (void)onOpenStartup;
@@ -345,8 +346,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     TXTerminalSessionManager *_sessionManager;
     UIView *_sidebarView; // full width, slides in from the left
     UIStackView *_sidebarSessionStack; // window cards, rebuilt on change
+    UIStackView *_sidebarContentStack; // banner, nav rows, header, cards: the scroll view's content
     NSLayoutConstraint *_sidebarLeadingConstraint; // -width when closed, 0 open
-    NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // -12 from the safe bottom
+    NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // -46 from the sidebar bottom (34 home indicator + 12)
     UIView *_sidebarBottomBar; // gear, files: the swipe-to-close guard
     BOOL _sidebarVisible;
     // Paste serialisation: a generation counter (a new paste, a
@@ -1106,6 +1108,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // the session list changes.
     UIScrollView *sidebarScroll = [[UIScrollView alloc] init];
     sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    // No automatic inset adjustment: the scroll view's frame is
+    // already pinned between the profile row and the bottom bar
+    // (both safe-area aware), so the safe area must not also be
+    // added as a content inset — when the sidebar opens as the
+    // keyboard dismisses, the safe area is in flux, and an
+    // adjusted inset can park the list on empty space instead of
+    // the banner at the top.
+    sidebarScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [_sidebarView addSubview:sidebarScroll];
     _sidebarScrollView = sidebarScroll;
     _sidebarSessionStack = [[UIStackView alloc] init];
@@ -1129,7 +1139,15 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     filesButton.accessibilityHint = @"Opens the TermX folder in Files.";
     [bottomBar addSubview:filesButton];
 
-    _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12];
+    // The bottom bar sits 12 pt above the home indicator, anchored
+    // to the sidebar's own bottom edge — not to the safe area.
+    // The safe area can still be raised by the keyboard height when
+    // the sidebar opens (the keyboard is dismissing under it), and
+    // a safe-area anchor then parks the bar ~300 pt too high, in
+    // the middle of the panel. The home indicator is 34 pt on
+    // this device class, so -46 lands the bar in the same place
+    // as the safe-area anchor when the safe area is correct.
+    _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor constant:-46];
     // The sidebar content scrolls as one list: the profile row is
     // fixed at the top and the bottom bar fixed at the bottom, but
     // the banner, the nav rows, the Windows header and the window
@@ -1143,6 +1161,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     sidebarContentStack.spacing = 8;
     sidebarContentStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebarScroll addSubview:sidebarContentStack];
+    _sidebarContentStack = sidebarContentStack;
     // Re-parenting: these were added to _sidebarView above;
     // adding them as arranged subviews moves them into the stack.
     [sidebarContentStack addArrangedSubview:banner];
@@ -1389,6 +1408,29 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     NSUInteger n = (NSUInteger)ceil(targetY / rowHeight);
     if (rows > 0 && n >= rows) n = rows - 1;
     return n;
+}
+
+// Sidebar geometry diagnostic: the middle of the sidebar
+// rendered empty on device (profile row and bottom bar showed,
+// banner, nav rows and window cards did not), while the
+// construction and constraints read correct in source. Logs the
+// view bounds and safe area (so a short view or a keyboard-raised
+// safe area shows at once), the sidebar and scroll view frames,
+// the scroll view's content size and offset, the content stack
+// and session stack frames with their arranged counts, and the
+// session count — the exact runtime state a static read cannot
+// see. Called when the sidebar opens.
+- (void)tx_logSidebarState:(NSString *)label {
+    TXLogEngine(@"Sidebar: %@ view=%@ safeBottom=%.0f sidebar=%@ scroll=%@ contentSize=%@ offset=%@",
+                label, NSStringFromCGRect(self.view.bounds), self.view.safeAreaInsets.bottom,
+                NSStringFromCGRect(_sidebarView.frame), NSStringFromCGRect(_sidebarScrollView.frame),
+                NSStringFromCGSize(_sidebarScrollView.contentSize), NSStringFromCGPoint(_sidebarScrollView.contentOffset));
+    TXLogEngine(@"Sidebar: %@ contentStack=%@ arranged=%lu sessionStack=%@ cards=%lu sessions=%lu",
+                label, NSStringFromCGRect(_sidebarContentStack.frame),
+                (unsigned long)_sidebarContentStack.arrangedSubviews.count,
+                NSStringFromCGRect(_sidebarSessionStack.frame),
+                (unsigned long)_sidebarSessionStack.arrangedSubviews.count,
+                (unsigned long)_sessionManager.sessions.count);
 }
 
 // Edge fade hierarchy/visibility diagnostic: the strips are
@@ -2071,6 +2113,17 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         [self releaseCtrl];
         [self releaseAlt];
         [self releaseShift];
+        // The list opens at the top, freshly built: a scroll
+        // position left over from a previous open (or an inset
+        // applied while the keyboard was dismissing) can park
+        // the list on empty space below the content, so the
+        // banner, the nav rows and the window cards never show.
+        // Rebuilding here also covers a list built before the
+        // first session existed.
+        [self rebuildSidebarSessions];
+        _sidebarScrollView.contentOffset = CGPointZero;
+        [self.view layoutIfNeeded];
+        [self tx_logSidebarState:@"open"];
         // Cards stagger in on the first open only, and never under
         // Reduce Motion (cards arrive already in place). The
         // stagger used to replay on every open for a list the user
@@ -2102,7 +2155,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     } else {
         // A closed sidebar rebuilds the list, so it is whole
         // again next time it opens.
-        _sidebarBottomBarBottomConstraint.constant = -12;
+        _sidebarBottomBarBottomConstraint.constant = -46;
         [self rebuildSidebarSessions];
     }
     // Full width: the closed constant is the live width, not a

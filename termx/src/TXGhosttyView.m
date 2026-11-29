@@ -1058,8 +1058,19 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     ghostty_surface_smooth_scroll_s state;
     memset(&state, 0, sizeof(state));
     ghostty_surface_smooth_scroll(_surface, &state);
-    if (!state.available || state.cell_height == 0 || state.max_row == 0) {
+    if (!state.available || state.cell_height == 0) {
         _pinchScrollAnchorValid = NO;
+        return;
+    }
+    if (state.max_row == 0) {
+        // No scrollback yet: there is nothing to scroll, but keep
+        // the anchor pending instead of dropping it. A font
+        // increase shrinks the grid and pushes lines into
+        // scrollback, so the next re-layout can have scrollback
+        // to anchor to — dropping it here meant a pinch that
+        // started with no scrollback (a fresh shell, just prompts)
+        // never anchored at all, and the viewport dropped to the
+        // bottom on every font step.
         return;
     }
     if (_viewportRows == _pinchRowsAtBegan && _viewportColumns == _pinchColsAtBegan) {
