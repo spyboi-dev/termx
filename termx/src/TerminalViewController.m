@@ -35,7 +35,7 @@
 #import "TXTerminalSessionManager.h"
 #import "TXTheme.h"
 
-@interface TerminalViewController () <KernEngineDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate, TXTerminalSessionManagerDelegate, UIDocumentPickerDelegate>
+@interface TerminalViewController () <KernEngineDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate, TXTerminalSessionManagerDelegate, UIDocumentPickerDelegate, UIEditMenuInteractionDelegate>
 // Chrome helpers (Sessions section): haptics.
 - (void)chromeLightHaptic;
 - (void)chromeMediumHaptic;
@@ -210,6 +210,13 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     BOOL _didClearScreenOnBoot; // clear-on-boot already done for this terminal instance
     CGPoint _exitPanStart; // where the top-edge exit drag began
     BOOL _exitPanBeganAtBottom; // the terminal was at the bottom when the exit drag began
+    // Long-press text selection: the gesture, the edit menu it
+    // opens, the point the menu anchors to, and whether a
+    // selection drag (hold, then drag to extend) is in progress.
+    UILongPressGestureRecognizer *_selectionLongPress;
+    UIEditMenuInteraction *_selectionMenuInteraction;
+    CGPoint _selectionMenuPoint;
+    BOOL _selectionDragActive;
     // Edge fades (the scroll edge effect): the fade strips at
     // the top and bottom of the terminal, where scrolling text
     // disappears into the fade instead of being cut sharply.
@@ -600,6 +607,25 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         initWithTarget:self action:@selector(onTapTerminal:)];
     [_output addGestureRecognizer:tap];
 
+    // Long press to select text: press and hold, and the word
+    // under the finger is selected and the edit menu opens with
+    // Copy and Paste; dragging after the hold extends the
+    // selection. The pan (swipe scroll), the tap (focus) and the
+    // exit pan all require this to fail first, so a quick drag
+    // still scrolls, a quick tap still focuses, and only a real
+    // hold starts a selection. The pinch is two fingers and never
+    // competes with this one-finger hold.
+    _selectionLongPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onLongPressTerminal:)];
+    _selectionLongPress.minimumPressDuration = 0.5;
+    _selectionLongPress.allowableMovement = 10;
+    _selectionLongPress.cancelsTouchesInView = NO;
+    [_output addGestureRecognizer:_selectionLongPress];
+    [_output.scrollPanGestureRecognizer requireGestureRecognizerToFail:_selectionLongPress];
+    [tap requireGestureRecognizerToFail:_selectionLongPress];
+    _selectionMenuInteraction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+    [_output addInteraction:_selectionMenuInteraction];
+
     // The way back to the startup screen: a downward drag that
     // starts in the top strip of the terminal. A scroll through the
     // scrollback starts anywhere and goes either way; this one only
@@ -619,6 +645,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // strip and travelling down could dismiss the terminal.
     exitPan.maximumNumberOfTouches = 1;
     [_output addGestureRecognizer:exitPan];
+    // A hold is a selection, not an exit drag: the exit pan waits
+    // for the long press to fail, like the scroll pan and the tap.
+    [exitPan requireGestureRecognizerToFail:_selectionLongPress];
 
     // Guest-dead notice: if the guest fails or stops while the
     // terminal is open, the screen would otherwise just go dead
@@ -1777,10 +1806,143 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self.view endEditing:YES];
 }
 
-// Tap the terminal to focus the keyboard.
+// Tap the terminal to focus the keyboard. A tap anywhere also
+// clears a selection (and dismisses its menu), so tapping away
+// from selected text is how the selection goes away.
 - (void)onTapTerminal:(UITapGestureRecognizer *)tap {
     (void)tap;
+    if ([_output hasSelection]) [_output clearSelection];
+    [_selectionMenuInteraction dismissMenu];
     [_input becomeFirstResponder];
+}
+
+// --- Long-press text selection ---
+//
+// A hold selects the word under the finger (Ghostty's own mouse
+// selection, highlighted in the Metal layer), then the edit menu
+// opens with Copy and Paste. Dragging after the hold extends the
+// selection; lifting the finger ends the drag and the menu opens
+// again at the finger. Copy keeps the selection highlighted; Paste
+// clears it and sends the clipboard text to the guest through the
+// same path the key row Paste button uses.
+//
+// The menu is UIEditMenuInteraction (the modern edit-menu API),
+// not UIMenuController: the keyboard is owned by a zero-frame
+// hidden input field, so making the terminal the first responder
+// for UIMenuController would be fragile, while the interaction
+// presents the menu wherever it is told to.
+
+// Show the edit menu at the point, with Copy when there is a
+// selection and Paste when the pasteboard holds a string. Nothing
+// to offer means no menu at all.
+- (void)tx_showSelectionMenuAtPoint:(CGPoint)point {
+    BOOL hasSelection = [_output hasSelection];
+    NSString *pasteboardString = [UIPasteboard generalPasteboard].string;
+    BOOL hasPaste = pasteboardString != nil && pasteboardString.length > 0;
+    if (!hasSelection && !hasPaste) return;
+    _selectionMenuPoint = point;
+    UIEditMenuConfiguration *config = [UIEditMenuConfiguration
+        configurationWithIdentifier:@"termx-selection"
+                        sourcePoint:point];
+    [_selectionMenuInteraction presentEditMenuWithConfiguration:config];
+}
+
+- (void)onLongPressTerminal:(UILongPressGestureRecognizer *)press {
+    CGPoint point = [press locationInView:_output];
+    switch (press.state) {
+        case UIGestureRecognizerStateBegan: {
+            // A full-screen app with mouse reporting on tracks the
+            // mouse itself and Ghostty does no selection: offer
+            // Paste only, with no selection.
+            if ([_output isMouseCaptured]) {
+                _selectionDragActive = NO;
+                [self tx_showSelectionMenuAtPoint:point];
+                return;
+            }
+            [_output selectWordAtPoint:point];
+            _selectionDragActive = YES;
+            [self keyHaptic];
+            [self tx_showSelectionMenuAtPoint:point];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!_selectionDragActive) break;
+            // The menu would sit over the text being selected, so
+            // hide it while the drag extends the selection; it
+            // comes back when the finger lifts.
+            [_selectionMenuInteraction dismissMenu];
+            [_output extendSelectionToPoint:point];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            if (!_selectionDragActive) break;
+            _selectionDragActive = NO;
+            [_output endSelectionDrag];
+            [self tx_showSelectionMenuAtPoint:point];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// The menu's contents: Copy when there is a selection, Paste when
+// the pasteboard holds a string. Built fresh each time it opens,
+// so a Copy after the selection was cleared, or a Paste with an
+// empty pasteboard, never appears.
+- (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction
+           menuForConfiguration:(UIEditMenuConfiguration *)configuration {
+    (void)interaction;
+    (void)configuration;
+    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+    if ([_output hasSelection]) {
+        UIAction *copy = [UIAction actionWithTitle:@"Copy"
+                                             image:[UIImage systemImageNamed:@"doc.on.doc"]
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+            (void)action;
+            [self tx_copySelection];
+        }];
+        [actions addObject:copy];
+    }
+    NSString *pasteboardString = [UIPasteboard generalPasteboard].string;
+    if (pasteboardString != nil && pasteboardString.length > 0) {
+        UIAction *paste = [UIAction actionWithTitle:@"Paste"
+                                              image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction *action) {
+            (void)action;
+            // Paste clears the selection first (the pasted text
+            // replaces it, the way typing over a selection does),
+            // then sends the clipboard through the same path the
+            // key row Paste button uses.
+            if ([_output hasSelection]) [_output clearSelection];
+            [self onPaste];
+        }];
+        [actions addObject:paste];
+    }
+    return [UIMenu menuWithChildren:actions];
+}
+
+// The menu anchors to the point the long press was at (kept in
+// _selectionMenuPoint by tx_showSelectionMenuAtPoint:).
+- (CGRect)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    targetRectForConfiguration:(UIEditMenuConfiguration *)configuration {
+    (void)interaction;
+    (void)configuration;
+    return CGRectMake(_selectionMenuPoint.x - 8, _selectionMenuPoint.y - 8, 16, 16);
+}
+
+// Copy the selection to the general pasteboard. The selection
+// stays highlighted after the copy, so the user can see what was
+// copied (and copy again, or extend it, without re-selecting).
+- (void)tx_copySelection {
+    NSString *text = [_output selectedText];
+    if (text == nil || text.length == 0) return;
+    [UIPasteboard generalPasteboard].string = text;
+    [self keyHaptic];
 }
 
 // The exit drag: a downward pan that begins in the top strip of the

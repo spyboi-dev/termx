@@ -190,6 +190,7 @@ static void TXGhosttyWriteClipboard(
     CADisplayLink *_scrollMomentumLink;
     TXGhosttyMomentumProxy *_scrollMomentumProxy;
     CGFloat _scrollMomentumVelocityY;
+    UIPanGestureRecognizer *_scrollPan; // swipe to scroll the scrollback
 }
 
 @synthesize viewportColumns = _viewportColumns;
@@ -228,6 +229,7 @@ static void TXGhosttyWriteClipboard(
     scrollPan.minimumNumberOfTouches = 1;
     scrollPan.maximumNumberOfTouches = 1;
     [self addGestureRecognizer:scrollPan];
+    _scrollPan = scrollPan;
     return self;
 }
 
@@ -1058,6 +1060,89 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     ghostty_surface_free_text(_surface, &text);
     return result;
 }
+
+- (UIPanGestureRecognizer *)scrollPanGestureRecognizer {
+    return _scrollPan;
+}
+
+// --- Text selection (long press) ---
+//
+// Ghostty's native mouse selection: the press/release pairs below
+// are the same events a real double-click sends, so Ghostty runs
+// its own selection gesture (click count 1 = cell, 2 = word,
+// 3 = line; a double-click on a URL selects the whole URL) and
+// renders the highlight in the Metal layer. The selected text is
+// read back through ghostty_surface_read_selection, which reads
+// the terminal's pages, so a selection made in scrolled-back
+// output is read too, not just the visible screen.
+
+- (BOOL)hasSelection {
+    if (!_surface) return NO;
+    return ghostty_surface_has_selection(_surface);
+}
+
+- (NSString *)selectedText {
+    if (!_surface) return nil;
+    ghostty_text_s text;
+    memset(&text, 0, sizeof(text));
+    if (!ghostty_surface_read_selection(_surface, &text)) return nil;
+    NSString *result = nil;
+    if (text.text && text.text_len > 0) {
+        result = [[NSString alloc] initWithBytes:text.text
+                                          length:(NSUInteger)text.text_len
+                                        encoding:NSUTF8StringEncoding];
+    }
+    ghostty_surface_free_text(_surface, &text);
+    return result;
+}
+
+- (BOOL)isMouseCaptured {
+    if (!_surface) return NO;
+    return ghostty_surface_mouse_captured(_surface);
+}
+
+- (void)selectWordAtPoint:(CGPoint)point {
+    if (!_surface) return;
+    ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
+    // View points: the surface converts them with the content
+    // scale (the same as the reference's sendPointerPosition).
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
+    // Double-click: two press/release pairs sent in one turn,
+    // inside Ghostty's 500 ms click interval (click-repeat-interval
+    // x 1,000,000 ns), so the second press counts as click 2 and
+    // selects the word under the finger. The second press is left
+    // HELD (no release): while it is held, mouse_pos drags extend
+    // the selection, and the release that ends it is sent by
+    // endSelectionDrag when the finger lifts.
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
+}
+
+- (void)extendSelectionToPoint:(CGPoint)point {
+    if (!_surface) return;
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, (ghostty_input_mods_e)0);
+}
+
+- (void)endSelectionDrag {
+    if (!_surface) return;
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, (ghostty_input_mods_e)0);
+}
+
+- (void)clearSelection {
+    if (!_surface) return;
+    if (!ghostty_surface_has_selection(_surface)) return;
+    // A click clears Ghostty's selection (the reference's
+    // sendTapClick notes the same: a click ends any selection).
+    // The mouse is not captured while a selection exists, so the
+    // click reaches nothing in the guest. The point does not
+    // matter for clearing; use the top-left cell.
+    ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
+    ghostty_surface_mouse_pos(_surface, 0, 0, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
+    ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods);
+}
+
 
 - (void)dealloc {
     TXLogEngine(@"TXGhosttyView dealloc");

@@ -122,4 +122,43 @@
 // ready yet.
 - (NSString *)visibleScreenText;
 
+// The swipe-to-scroll pan (one finger, scrolls the scrollback),
+// exposed so the controller can gate it on the long-press
+// selection gesture: a hold-and-drag must extend the selection,
+// not scroll.
+@property (nonatomic, readonly) UIPanGestureRecognizer *scrollPanGestureRecognizer;
+
+// Text selection, Ghostty's native mouse selection. The highlight
+// is rendered by Ghostty itself in the Metal layer, so it matches
+// the terminal and follows the scrollback; there is no UIKit
+// overlay to drift. Long press selects the word under the finger;
+// dragging after it extends the selection.
+- (BOOL)hasSelection;
+// The selected text, or nil when there is no selection. Covers
+// the scrollback the user scrolled to, not just the visible
+// screen: the selection lives in the terminal's pages.
+- (NSString *)selectedText;
+// The guest app is tracking the mouse (a full-screen app with
+// mouse reporting on). Ghostty forwards mouse events to the guest
+// then and does no selection of its own.
+- (BOOL)isMouseCaptured;
+// Double-click at the point: two press/release pairs in one turn,
+// inside Ghostty's 500 ms click interval, so the second press
+// counts as click 2 and selects the word (or the URL) under the
+// finger. The second press is left HELD (no release) so a drag
+// after the long press extends the selection instead of starting
+// a new one.
+- (void)selectWordAtPoint:(CGPoint)point;
+// Move the mouse while the button is held, extending the
+// selection to the point.
+- (void)extendSelectionToPoint:(CGPoint)point;
+// Release the button, finalizing the selection. The selection
+// stays highlighted after the release.
+- (void)endSelectionDrag;
+// Clear the selection with a click, which is how Ghostty clears
+// it (a click ends any selection). The mouse is not captured
+// while a selection exists, so the click reaches nothing in the
+// guest. A no-op when there is no selection.
+- (void)clearSelection;
+
 @end
