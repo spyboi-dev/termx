@@ -1,6 +1,7 @@
 // TXStikJITCoordinator - see the header.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "TXStikJITCoordinator.h"
+#import "KernEngine.h"
 #import "TXLog.h"
 #import "TXLoopbackProbe.h"
 #import "TXPairingStore.h"
@@ -51,6 +52,27 @@ static NSString *const kTXStikJITScriptName = @"universal.js";
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
     if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) return NO;
     return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        // Once per boot, not once per launch: a stopped guest
+        // re-arms the auto-enable for the next boot.
+        __weak TXStikJITCoordinator *weakSelf = self;
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:kTermXStateChanged object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            TXStikJITCoordinator *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if ([KernEngine shared].state == TermXStateStopped) {
+                strongSelf.autoEnableAttempted = NO;
+            }
+        }];
+    }
+    return self;
 }
 
 #pragma mark - Method selection
@@ -262,9 +284,22 @@ static NSString *const kTXStikJITScriptName = @"universal.js";
 }
 
 + (void)openLocalDevVPN {
-    NSURL *url = [self localDevVPNInstalled] ? [self localDevVPNConnectURL] : [self localDevVPNAppStoreURL];
-    TXLogEngine(@"[jit] LocalDevVPN %@", [self localDevVPNInstalled] ? @"connect" : @"app-store");
+    BOOL installed = [self localDevVPNInstalled];
+    NSURL *url = installed ? [self localDevVPNConnectURL] : [self localDevVPNAppStoreURL];
+    TXLogEngine(@"[jit] LocalDevVPN %@", installed ? @"connect" : @"app-store");
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    if (!installed) return;
+    // The tunnel needs a moment after connect before it routes:
+    // wait for the loopback instead of leaving the card showing
+    // "Not connected" until the next appearance.
+    [TXLoopbackProbe waitUntilReachableWithin:10 completion:^(TXLoopbackProbeResult *result) {
+        TXStikJITCoordinator *coordinator = [TXStikJITCoordinator shared];
+        coordinator.loopbackCheckedValue = YES;
+        coordinator.loopbackReachableValue = result.reachable;
+        coordinator.lastLoopbackDetailValue = result.detail;
+        TXLogEngine(@"[jit-loopback] after LocalDevVPN connect: %@ (%@)",
+                    result.reachable ? @"reachable" : @"unreachable", result.detail);
+    }];
 }
 
 #pragma mark - TXM/SPTM status
@@ -429,6 +464,9 @@ static NSString *const kTXStikJITScriptName = @"universal.js";
         return;
     }
     if (![self pairingStored]) {
+        // Not paired yet: do not consume the one attempt for this
+        // boot — pairing later and booting again must retry.
+        self.autoEnableAttempted = NO;
         self.lastAutoEnableStatusTextValue = @"JIT skipped: not paired.";
         TXLogEngine(@"[jit-auto] skipped: no pairing stored");
         return;
@@ -443,7 +481,10 @@ static NSString *const kTXStikJITScriptName = @"universal.js";
             TXLogEngine(@"[jit-auto] enabled: %@", statusText);
         } else {
             // Best-effort: the guest boots without JIT. The reason
-            // stays visible in About for diagnosis.
+            // stays visible in About for diagnosis. A failed first
+            // attempt must not consume the one attempt for this
+            // boot: the next boot retries.
+            strongSelf.autoEnableAttempted = NO;
             strongSelf.lastAutoEnableStatusTextValue =
                 [NSString stringWithFormat:@"JIT not enabled: %@", statusText];
             TXLogEngine(@"[jit-auto] failed: %@", statusText);

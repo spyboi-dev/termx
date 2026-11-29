@@ -6,6 +6,25 @@
 #import "TXLocalhostProxy.h"
 #import "TXTheme.h"
 
+// The proxy cannot tell "never set" from "explicitly emptied":
+// a saved empty array reads back as the 7 defaults. The cleared
+// flag (set here and in About when the list is emptied) makes
+// this reader show an empty list instead. Adding a port clears it.
+static NSString *const kTXLocalhostPortsClearedDefaultsKey = @"termx.localhostPortsCleared";
+
+static NSArray<NSNumber *> *TXEffectiveConfiguredPorts(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kTXLocalhostPortsClearedDefaultsKey]) {
+        return @[];
+    }
+    return [TXLocalhostProxy configuredPorts];
+}
+
+static void TXSetEffectiveConfiguredPorts(NSArray<NSNumber *> *ports) {
+    [[NSUserDefaults standardUserDefaults] setBool:(ports.count == 0)
+                                            forKey:kTXLocalhostPortsClearedDefaultsKey];
+    [TXLocalhostProxy setConfiguredPorts:ports];
+}
+
 typedef NS_ENUM(NSInteger, TXLocalhostSection) {
     TXLocalhostSectionConfigured = 0,
     TXLocalhostSectionAuto,
@@ -63,9 +82,9 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
     (void)tableView;
     switch (section) {
         case TXLocalhostSectionConfigured:
-            return [TXLocalhostProxy configuredPorts].count;
+            return TXEffectiveConfiguredPorts().count;
         case TXLocalhostSectionAuto: {
-            NSSet<NSNumber *> *configured = [NSSet setWithArray:[TXLocalhostProxy configuredPorts]];
+            NSSet<NSNumber *> *configured = [NSSet setWithArray:TXEffectiveConfiguredPorts()];
             NSUInteger count = 0;
             for (NSNumber *port in [[KernEngine shared] localhostAutoPorts]) {
                 if (![configured containsObject:port]) count++;
@@ -96,7 +115,7 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
 }
 
 - (NSArray<NSNumber *> *)autoPorts {
-    NSSet<NSNumber *> *configured = [NSSet setWithArray:[TXLocalhostProxy configuredPorts]];
+    NSSet<NSNumber *> *configured = [NSSet setWithArray:TXEffectiveConfiguredPorts()];
     NSMutableArray<NSNumber *> *autoPorts = [NSMutableArray array];
     for (NSNumber *port in [[KernEngine shared] localhostAutoPorts]) {
         if (![configured containsObject:port]) [autoPorts addObject:port];
@@ -121,7 +140,7 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
     cell.detailTextLabel.text = nil;
 
     if (indexPath.section == TXLocalhostSectionConfigured) {
-        NSNumber *port = [TXLocalhostProxy configuredPorts][indexPath.row];
+        NSNumber *port = TXEffectiveConfiguredPorts()[indexPath.row];
         cell.textLabel.text = [NSString stringWithFormat:@"127.0.0.1:%@", port];
     } else if (indexPath.section == TXLocalhostSectionAuto) {
         NSNumber *port = [self autoPorts][indexPath.row];
@@ -146,10 +165,10 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle != UITableViewCellEditingStyleDelete) return;
     if (indexPath.section != TXLocalhostSectionConfigured) return;
-    NSMutableArray<NSNumber *> *ports = [[TXLocalhostProxy configuredPorts] mutableCopy];
+    NSMutableArray<NSNumber *> *ports = [TXEffectiveConfiguredPorts() mutableCopy];
     if (indexPath.row < (NSInteger)ports.count) {
         [ports removeObjectAtIndex:indexPath.row];
-        [TXLocalhostProxy setConfiguredPorts:ports];
+        TXSetEffectiveConfiguredPorts(ports);
         [[KernEngine shared] restartLocalhostProxy];
     }
     [tableView reloadData];
@@ -158,12 +177,26 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != TXLocalhostSectionAdd) return;
+    [self presentAddPortAlertWithInitialText:nil errorMessage:nil];
+}
+
+// The Add alert, re-presented with the typed value kept when the
+// input is invalid or a duplicate: the old handler silently
+// dismissed the alert and dropped the port, leaving the user
+// guessing why nothing was added.
+- (void)presentAddPortAlertWithInitialText:(NSString *)initialText
+                              errorMessage:(NSString *)errorMessage {
+    NSString *message = errorMessage
+        ? [NSString stringWithFormat:@"%@ Forward a guest localhost port to the iPhone's localhost.",
+           errorMessage]
+        : @"Forward a guest localhost port to the iPhone's localhost.";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Add Port"
-                                                                   message:@"Forward a guest localhost port to the iPhone's localhost."
+                                                                   message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"Port, e.g. 3000";
         textField.keyboardType = UIKeyboardTypeNumberPad;
+        textField.text = initialText;
     }];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
@@ -174,14 +207,22 @@ typedef NS_ENUM(NSInteger, TXLocalhostSection) {
         (void)action;
         TXLocalhostDetailViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        NSInteger port = [alert.textFields.firstObject.text integerValue];
-        if (port < 1 || port > 65535) return;
-        NSMutableArray<NSNumber *> *ports = [[TXLocalhostProxy configuredPorts] mutableCopy];
-        if (![ports containsObject:@(port)]) {
-            [ports addObject:@(port)];
-            [TXLocalhostProxy setConfiguredPorts:ports];
-            [[KernEngine shared] restartLocalhostProxy];
+        NSString *typed = alert.textFields.firstObject.text;
+        NSInteger port = [typed integerValue];
+        if (port < 1 || port > 65535) {
+            [strongSelf presentAddPortAlertWithInitialText:typed
+                                              errorMessage:@"Port must be 1–65535."];
+            return;
         }
+        NSMutableArray<NSNumber *> *ports = [TXEffectiveConfiguredPorts() mutableCopy];
+        if ([ports containsObject:@(port)]) {
+            [strongSelf presentAddPortAlertWithInitialText:typed
+                                              errorMessage:@"Port already added."];
+            return;
+        }
+        [ports addObject:@(port)];
+        TXSetEffectiveConfiguredPorts(ports);
+        [[KernEngine shared] restartLocalhostProxy];
         [strongSelf.tableView reloadData];
     }]];
     [self presentViewController:alert animated:YES completion:nil];

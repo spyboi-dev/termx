@@ -36,8 +36,11 @@
 // added to the image (configure-rootfs-slim.sh) and the image
 // rebuilt. Until then, starting tmux prints "command not found" and
 // the manager reverts to a single session with an alert (see
-// checkConsoleOutputForTmuxFailure:). The last session can never
-// be closed; the X is hidden when only one remains.
+// checkConsoleOutputForTmuxFailure:). That same check also prunes a
+// dead window: a tmux "can't find window" error naming a window the
+// manager holds means the user exited it by hand, so the sidebar
+// drops it instead of staying out of sync. The last session can
+// never be closed; the X is hidden when only one remains.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <Foundation/Foundation.h>
 
@@ -79,8 +82,11 @@
 
 // The + button: start tmux and open a second window (first time),
 // or open a new tmux window (later). No-op when the shell is not
-// at a prompt on the first start (alert instead).
-- (void)createSession;
+// at a prompt on the first start (alert instead), while a start is
+// already in flight, or when the guest is not running (alert
+// instead). Returns YES when creation actually started, NO when it
+// no-opped, so the caller knows whether to close the sidebar.
+- (BOOL)createSession;
 // Switch the visible tmux window to the session at index.
 - (void)switchToSessionAtIndex:(NSUInteger)index;
 // Close the session at index. No-op when it is the only one.
@@ -90,7 +96,12 @@
 
 // Called from the terminal's live console-output handler with each
 // chunk. While a tmux start is pending, "command not found" means
-// tmux is not installed: revert to one session and alert.
+// tmux is not installed: revert to one session and alert. The
+// pending flag clears when the start is observed to settle (the
+// command echoed and a shell prompt came back inside tmux), not on
+// a timer. On any chunk while tmux is up, a "can't find window" /
+// "no such window" error naming a held window prunes that dead
+// window and rebuilds the sidebar.
 - (void)checkConsoleOutputForTmuxFailure:(NSData *)data;
 
 // YES when the visible screen ends at the shell prompt, so typing

@@ -133,7 +133,14 @@ static void TXLogCapFileToTail(NSString *path) {
     NSUInteger keepFrom = data.length - 256 * 1024;
     const uint8_t *bytes = (const uint8_t *)data.bytes;
     while (keepFrom < data.length && bytes[keepFrom] != '\n') keepFrom++;
-    if (keepFrom < data.length) keepFrom++; // skip the newline itself
+    if (keepFrom >= data.length) {
+        // No newline in the last 256 KiB (item 8): the old code let
+        // keepFrom run to the end and kept an empty tail, wiping
+        // the log. Keep the last 256 KiB as-is instead.
+        keepFrom = data.length - 256 * 1024;
+    } else {
+        keepFrom++; // skip the newline itself
+    }
     NSData *tail = [data subdataWithRange:NSMakeRange(keepFrom, data.length - keepFrom)];
     NSString *tmpPath = [path stringByAppendingString:@".cap-tmp"];
     if (![tail writeToFile:tmpPath atomically:NO]) return;

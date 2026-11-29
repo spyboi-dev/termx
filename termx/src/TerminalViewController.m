@@ -2,10 +2,10 @@
 //
 // The terminal screen follows NewTerm 3's model (hbang/NewTerm, Apache-2.0):
 // a scrolling terminal, system monospace font, and the keyboard toolbar
-// above the software keyboard: Ctrl (toggle), Alt (toggle), Esc, Tab,
-// More (toggle), Paste, and four separate arrow keys on the primary row;
-// Home, End, PgUp, PgDn, Del, Copy and Fn (toggle) on the secondary row;
-// F1-F12 on a horizontally scrolling Fn row. Alt prefixes ESC to the
+// above the software keyboard: Ctrl, Alt, Shift, Esc, Tab, More, Backspace,
+// Return, Left, Right and hide-keyboard on the primary row (11 keys, 33 pt);
+// Home, End, PgUp, PgDn, Del, Copy, Paste, Fn, Up and Down on the secondary
+// row; F1-F12 on a horizontally scrolling Fn row. Alt prefixes ESC to the
 // next input, the standard terminal behaviour (Emacs, tmux, readline).
 // The terminal itself is Ghostty (libghostty) now, not the old hand-
 // rolled vt.c + UITextView: TXGhosttyView owns the Ghostty surface and
@@ -55,6 +55,17 @@
 - (void)tx_buildEdgeFades;
 - (void)tx_updateEdgeFadeColors;
 - (void)tx_logEdgeFadeState:(NSString *)label;
+- (UIColor *)tx_effectiveTerminalBackgroundColor;
+- (UIColor *)tx_chromeForegroundColor;
+- (UIColor *)tx_latchColor;
+- (BOOL)tx_isLightTheme;
+- (void)tx_applyThemeToChrome;
+- (void)tx_applyAccessibilityDisplaySettings;
+- (void)tx_updateTerminalAccessibilityValue;
+- (void)tx_updateSidebarCompactLayout;
+- (BOOL)tx_hapticsEnabled;
+- (void)tx_repositionBootPromptIfNeeded;
+- (void)onOpenStartup;
 @end
 
 // The scroll edge fade, drawn directly in drawRect: with the
@@ -168,8 +179,10 @@
     CGFloat h = CGRectGetHeight(self.bounds);
     if (w <= 0 || h <= 0) return;
     // Deep blue at the bottom, brighter blue at the top, the
-    // Premium Offer card's gradient: #1D4ED8 to #3B82F6.
-    CGFloat top[4] = {59.0 / 255, 130.0 / 255, 246.0 / 255, 1};
+    // Premium Offer card's gradient: #1D4ED8 to #2563EB. The top
+    // stop is #2563EB, not #3B82F6: white 22 pt bold on #3B82F6
+    // is only 3.68:1, and the 16 pt subtitle needs 4.5:1.
+    CGFloat top[4] = {37.0 / 255, 99.0 / 255, 235.0 / 255, 1};
     CGFloat bottom[4] = {29.0 / 255, 78.0 / 255, 216.0 / 255, 1};
     for (CGFloat y = 0; y < h; y += 1) {
         CGFloat t = y / h;
@@ -183,14 +196,9 @@
 
 @end
 
-static const uint8_t kFnBytes[12][6] = {
-    {0x1B, 'O', 'P'}, {0x1B, 'O', 'Q'}, {0x1B, 'O', 'R'}, {0x1B, 'O', 'S'},
-    {0x1B, '[', '1', '5', '~'}, {0x1B, '[', '1', '7', '~'},
-    {0x1B, '[', '1', '8', '~'}, {0x1B, '[', '1', '9', '~'},
-    {0x1B, '[', '2', '0', '~'}, {0x1B, '[', '2', '1', '~'},
-    {0x1B, '[', '2', '3', '~'}, {0x1B, '[', '2', '4', '~'},
-};
-static const size_t kFnLens[12] = {3, 3, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5};
+// F1-F12 go through Ghostty's key path (addGhosttyKey), not legacy
+// byte tables: Ghostty's encoder adapts to application cursor keys
+// and the kitty protocol, which hard-coded ESC O P…S never does.
 
 // The hidden field that owns the software keyboard. A plain
 // UITextField swallows the delete key when it is empty: UIKit calls
@@ -239,10 +247,10 @@ static const size_t kFnLens[12] = {3, 3, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5};
 // alone over the terminal is a glass button itself:
 // glass on glass is the double ring the user saw (a glass
 // container's edge plus the button's own glass edge). The key row
-// is one glass surface; the icons on top of it are plain. The
-// glass is the toolbar's background; the keys on top of it are
-// plain circles, no glass. The sidebar is not glass any more:
-// it is pure black, the Grok sidebar's shape.
+// is one glass surface (the toolbar); the keys on it are plain
+// tinted icons with no glass of their own (see keyButton:).
+// The sidebar is not glass any more: it is pure black, the Grok
+// sidebar's shape.
 static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
     UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -256,16 +264,17 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     TXTerminalInputField *_input;
     UIButton *_ctrlButton;
     UIButton *_altButton;
+    UIButton *_shiftButton;
     UIButton *_moreButton;
     UIButton *_fnButton;
     BOOL _ctrlLatched;
     BOOL _altLatched;
+    BOOL _shiftLatched;
     UIStackView *_secondaryRow;
     UIScrollView *_fnRow;
     NSLayoutConstraint *_toolbarBottom;
     UIView *_toolbar; // the key-row bar; the grid runs behind it
     BOOL _didClearScreenOnBoot; // clear-on-boot already done for this terminal instance
-    CGPoint _exitPanStart; // where the top-edge exit drag began
     BOOL _exitPanBeganAtBottom; // the terminal was at the bottom when the exit drag began
     // Long-press text selection: the gesture, the edit menu it
     // opens, the point the menu anchors to, and whether a
@@ -299,6 +308,17 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIImpactFeedbackGenerator *_chromeLightHaptic; // light tap on chrome buttons
     UIImpactFeedbackGenerator *_chromeMediumHaptic; // medium tap on session create/close
     UISelectionFeedbackGenerator *_chromeSelectionHaptic; // selection: session switch, sidebar toggle
+    NSMutableArray<UIButton *> *_keyButtons; // every key-row button, re-tinted on theme change
+    UIButton *_panelButton; // top Sessions button, re-tinted on theme change
+    UIButton *_addButton; // top + button, re-tinted on theme change
+    UIVisualEffectView *_toolbarGlass; // key-row glass, hidden under Reduce Transparency
+    UIButton *_sidebarProfileButton; // first sidebar element, for VoiceOver layout change
+    NSLayoutConstraint *_bannerHeightConstraint; // >=92, or 0 in compact height
+    NSLayoutConstraint *_bannerZeroHeightConstraint; // 0 in compact height only
+    BOOL _sidebarHasOpenedOnce; // card stagger runs on the first open only
+    BOOL _userHasTyped; // any key/typed input since boot, gates prompt-row repositioning
+    CGSize _lastLayoutSize; // last laid-out size, for rotation detection
+    BOOL _terminalAXUpdatePending; // coalesced VoiceOver value update scheduled
     UIButton *_copyButton; // secondary-row Copy, kept so onCopyAll can show "Copied"
     UILabel *_guestStatusLabel; // "Guest stopped/failed" notice over the terminal
     NSUInteger _copyFeedbackGeneration; // Copy taps, so a later tap's "Copied" is not cut short by an earlier tap's timer
@@ -316,15 +336,88 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     NSString *_sidebarSearchText; // current filter, nil/empty means all windows
     UIView *_sidebarBottomBar; // gear, search, new-window: the swipe-to-close guard
     BOOL _sidebarVisible;
+    // Paste serialisation: a generation counter (a new paste, a
+    // dismiss, a window switch or a guest death invalidates the
+    // in-flight one) and an in-flight flag (a second paste while
+    // one runs is ignored, not interleaved with it).
+    NSUInteger _pasteGeneration;
+    BOOL _pasteInFlight;
+    // Input gating: a generation for the transient "input ignored"
+    // notice, so a later notice is not hidden by an earlier one's
+    // timer.
+    NSUInteger _inputDroppedFeedbackGeneration;
+    // Enter dedupe: the last time an Enter was sent, so the two
+    // Return paths (textFieldShouldReturn: and the "\n" branch)
+    // cannot send two Enters for one press.
+    NSTimeInterval _lastEnterSentAt;
+    // Live output held until the surface is sized: output fed
+    // before then would land in TXGhosttyView's shared pending
+    // buffer and be replayed (its DSR/DA/CPR replies dropped),
+    // so the controller holds live bytes itself and feeds them
+    // live once the viewport reports rows.
+    NSMutableData *_pendingLiveOutput;
+    // Arrow repeat: the button currently repeating, so a lift on
+    // one arrow never stops another arrow's repeat.
+    __weak UIButton *_repeatButton;
+    // Gestures the controller must tell apart in its delegate:
+    // the sidebar edge pan, the close swipe and its pan twin,
+    // the sidebar list scroll, and the exit pan.
+    UIScreenEdgePanGestureRecognizer *_sidebarEdgePan;
+    UISwipeGestureRecognizer *_sidebarCloseSwipe;
+    UIPanGestureRecognizer *_sidebarClosePan;
+    UIScrollView *_sidebarScrollView;
+    UIPanGestureRecognizer *_exitPan;
+    // Exit pan: the true touch start, captured in
+    // shouldReceiveTouch: before the recognizer has moved ~10 pt.
+    CGPoint _exitPanTouchStart;
+    BOOL _exitPanTouchStartValid;
+    // Selection autoscroll: while a selection drag is near the
+    // top/bottom edge, a timer re-extends the selection at the
+    // edge. TXGhosttyView exposes no scroll API, so this drives
+    // the drag point itself; the last drag point is kept here.
+    NSTimer *_selectionAutoscrollTimer;
+    CGFloat _selectionAutoscrollDirection;
+    CGPoint _selectionDragPoint;
+    // Reboot detection: the tail of recent console output, kept
+    // across chunks so a login banner split across two chunks
+    // still matches.
+    NSMutableData *_rebootBannerTail;
+    // Hardware keyboard: the UIKeyCommands, built once.
+    NSArray<UIKeyCommand *> *_hardwareKeyCommands;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // The root view is the theme's background color, not black:
+    // The root view is the terminal background color, not black:
     // it shows through behind the key row and the strip behind
     // the floating top buttons, so those areas follow the terminal
-    // color instead of staying black when the theme changes.
-    self.view.backgroundColor = TXTerminalThemeBackgroundColor();
+    // color instead of staying black when the theme changes. The
+    // color comes from the config file Ghostty actually loaded
+    // (see tx_effectiveTerminalBackgroundColor), not just the
+    // selected theme, so a hand-edited background line cannot
+    // leave the chrome on a different color from the grid.
+    self.view.backgroundColor = [self tx_effectiveTerminalBackgroundColor];
+    // Haptics default: ON unless Settings turned it off. The
+    // Settings screen registers the same default, but this screen
+    // must not read the key before Settings has ever opened, or
+    // boolForKey would read NO and silence every haptic.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"TXHapticsEnabled": @YES}];
+    // Display-accessibility changes apply live: Reduce
+    // Transparency / Increase Contrast re-skin the chrome, and a
+    // Dynamic Type change rebuilds the sidebar cards in the new
+    // sizes (the chrome labels scale themselves).
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_accessibilityDisplaySettingsDidChange:)
+                                                 name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_accessibilityDisplaySettingsDidChange:)
+                                                 name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_contentSizeCategoryDidChange:)
+                                                 name:UIContentSizeCategoryDidChangeNotification
+                                               object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(terminalThemeDidChange:)
                                                  name:TXTerminalThemeDidChangeNotification
@@ -363,6 +456,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _output = [[TXGhosttyView alloc] init];
     _output.translatesAutoresizingMaskIntoConstraints = NO;
     // VoiceOver: the output is the terminal itself, not a text field.
+    // It is an accessibility element (static text) whose value is
+    // the visible screen's last lines, updated on output (see
+    // tx_updateTerminalAccessibilityValue) — without this the
+    // terminal was invisible to VoiceOver entirely.
+    _output.isAccessibilityElement = YES;
+    _output.accessibilityTraits = UIAccessibilityTraitStaticText;
     _output.accessibilityLabel = @"Terminal output";
     _output.accessibilityHint = @"Shows the terminal output. Tap to focus the keyboard.";
     // Bytes the terminal wants to send to the guest go to the
@@ -376,6 +475,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _output.onBell = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        if (![strongSelf tx_hapticsEnabled]) return;
         [strongSelf->_bellHaptic impactOccurred];
         [strongSelf->_bellHaptic prepare];
     };
@@ -408,16 +508,21 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     panelButton.accessibilityLabel = @"Sessions";
     panelButton.accessibilityHint = @"Shows the session list.";
     [self.view addSubview:panelButton];
+    _panelButton = panelButton;
     UIButton *addButton = [self glassCircleButtonWithSymbol:@"plus" action:@selector(onNewSession)];
     addButton.accessibilityLabel = @"New session";
     addButton.accessibilityHint = @"Opens a new terminal window.";
     [self.view addSubview:addButton];
+    _addButton = addButton;
     UILayoutGuide *topSafe = self.view.safeAreaLayoutGuide;
+    // Leading/trailing anchor to the safe area, not the view edges:
+    // in landscape the leading safe inset clears the Dynamic
+    // Island / sensor housing.
     [NSLayoutConstraint activateConstraints:@[
         [panelButton.topAnchor constraintEqualToAnchor:topSafe.topAnchor constant:8],
-        [panelButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [panelButton.leadingAnchor constraintEqualToAnchor:topSafe.leadingAnchor constant:16],
         [addButton.topAnchor constraintEqualToAnchor:topSafe.topAnchor constant:8],
-        [addButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [addButton.trailingAnchor constraintEqualToAnchor:topSafe.trailingAnchor constant:-16],
     ]];
 
     // Replay the console output from before this screen existed, and
@@ -449,6 +554,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _input.delegate = self;
     _input.autocorrectionType = UITextAutocorrectionTypeNo;
     _input.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    // A terminal is not prose: no smart quotes/dashes, no smart
+    // insert/delete, no spell checking, and an ASCII keyboard so
+    // the software keyboard never offers emoji or accented keys.
+    _input.smartQuotesType = UITextSmartQuotesTypeNo;
+    _input.smartDashesType = UITextSmartDashesTypeNo;
+    _input.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    _input.spellCheckingType = UITextSpellCheckingTypeNo;
+    _input.keyboardType = UIKeyboardTypeASCIICapable;
     _input.returnKeyType = UIReturnKeyDefault;
     [self.view addSubview:_input];
 
@@ -477,17 +590,20 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     toolbar.isAccessibilityElement = NO;
     [self.view addSubview:toolbar];
 
-    // The bar's background is Liquid Glass (the same helper as
-    // the sidebar), so the terminal text shows through the key
-    // row instead of the bar reading as a solid dark strip: the
-    // grid fills the view to the bottom edge and the text scrolls
-    // behind the bar, dimmed by the glass and eased by the bottom
-    // fade. It takes no touches (the keys on top of it do), and
-    // it is pinned to the bar's edges, so it grows with the bar
-    // when the Fn or secondary row opens. The bar stays a row of
-    // separate circular glass keys over this surface — not a solid
-    // bar and not a pill — and the keys keep their own glass.
+    // The bar's background is Liquid Glass, so the terminal text
+    // shows through the key row instead of the bar reading as a
+    // solid dark strip: the grid fills the view to the bottom edge
+    // and the text scrolls behind the bar, dimmed by the glass and
+    // eased by the bottom fade. It takes no touches (the keys on
+    // top of it do), and it is pinned to the bar's edges, so it
+    // grows with the bar when the Fn or secondary row opens. The
+    // keys on it are plain tinted icons, not glass buttons of
+    // their own — one glass surface only (see keyButton:).
+    // Under Reduce Transparency this glass is hidden and the bar
+    // gets an opaque fill instead (see
+    // tx_applyAccessibilityDisplaySettings).
     UIVisualEffectView *toolbarGlass = TXLiquidGlassEffectView();
+    _toolbarGlass = toolbarGlass;
     toolbarGlass.userInteractionEnabled = NO;
     [toolbar addSubview:toolbarGlass];
     [NSLayoutConstraint activateConstraints:@[
@@ -516,19 +632,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [_fnRow addSubview:fnStack];
     for (int i = 0; i < 12; i++) {
         NSString *title = [NSString stringWithFormat:@"f%d", i + 1];
-        UIButton *b = [self keyButton:title];
-        NSData *data = [NSData dataWithBytes:kFnBytes[i] length:kFnLens[i]];
-        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-            (void)action;
-            // Weak capture: the button retains the action, the action
-            // retains this block, and a strong self here would retain
-            // the VC — a cycle dealloc never breaks. Same pattern as
-            // the arrow-repeat timer.
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            [strongSelf sendTextData:data];
-        }] forControlEvents:UIControlEventTouchUpInside];
-        [fnStack addArrangedSubview:b];
+        // Through Ghostty's key path with the latched modifiers,
+        // not legacy bytes: Ghostty's encoder adapts to
+        // application cursor keys and the kitty protocol, and a
+        // latched Ctrl/Alt actually applies instead of being
+        // released before the bytes are sent.
+        [self addGhosttyKey:fnStack title:title key:(ghostty_input_key_e)(GHOSTTY_KEY_F1 + i)];
     }
     // Pin to the content layout guide, not the frame: the twelve
     // F-keys are wider than the screen (~452 pt), so pinning to the
@@ -546,20 +655,27 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _fnRow.hidden = YES;
     [rows addArrangedSubview:_fnRow];
 
-    // Secondary row (hidden until More is toggled): Home End PgUp PgDn Del Copy Fn.
-    // Same circles as the primary row, spaced evenly across the
-    // row — seven keys in the same width, so the gaps are wider.
+    // Secondary row (hidden until More is toggled): Home End PgUp
+    // PgDn Del Copy Paste Fn Up Down — ten keys. Paste and the
+    // Up/Down arrows moved here from the primary row so the primary
+    // row is back to 11 keys at 33 pt (see keyCircleDiameter):
+    // Paste and Up/Down are used less often than Left/Right, and
+    // every key stays reachable, one tap away on More.
     _secondaryRow = [[UIStackView alloc] init];
     _secondaryRow.translatesAutoresizingMaskIntoConstraints = NO;
     _secondaryRow.axis = UILayoutConstraintAxisHorizontal;
     _secondaryRow.spacing = 4;
     _secondaryRow.distribution = UIStackViewDistributionEqualSpacing;
     _secondaryRow.alignment = UIStackViewAlignmentCenter;
-    [self addKey:_secondaryRow title:@"home" bytes:"\x1B[H" length:3];
-    [self addKey:_secondaryRow title:@"end" bytes:"\x1B[F" length:3];
-    [self addKey:_secondaryRow title:@"pgup" bytes:"\x1B[5~" length:4];
-    [self addKey:_secondaryRow title:@"pgdn" bytes:"\x1B[6~" length:4];
-    [self addKey:_secondaryRow title:@"del" bytes:"\x1B[3~" length:4];
+    // Through Ghostty's key path, not hard-coded legacy bytes:
+    // Ghostty's encoder adapts to application cursor keys
+    // (DECCKM) and the kitty protocol, which ESC[H / ESC[F /
+    // ESC O P…S sent as text never do.
+    [self addGhosttyKey:_secondaryRow title:@"home" key:GHOSTTY_KEY_HOME];
+    [self addGhosttyKey:_secondaryRow title:@"end" key:GHOSTTY_KEY_END];
+    [self addGhosttyKey:_secondaryRow title:@"pgup" key:GHOSTTY_KEY_PAGE_UP];
+    [self addGhosttyKey:_secondaryRow title:@"pgdn" key:GHOSTTY_KEY_PAGE_DOWN];
+    [self addGhosttyKey:_secondaryRow title:@"del" key:GHOSTTY_KEY_DELETE];
     // Copy: the visible screen to the clipboard, so copying does not
     // depend only on a long-press menu. (The old whole-transcript
     // copy needs the scrollback, which Ghostty does not expose yet;
@@ -570,20 +686,29 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _copyButton.accessibilityHint = @"Copies the visible screen.";
     [_copyButton addTarget:self action:@selector(onCopyAll) forControlEvents:UIControlEventTouchUpInside];
     [_secondaryRow addArrangedSubview:_copyButton];
+    // Paste: the clipboard icon (the icon itself is picked in
+    // keyButton). Same action, same chunked paste, same haptics
+    // as before — it just lives on the secondary row now.
+    UIButton *pasteButton = [self keyButton:@"paste"];
+    pasteButton.accessibilityHint = @"Pastes the clipboard into the terminal.";
+    [pasteButton addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
+    [_secondaryRow addArrangedSubview:pasteButton];
     _fnButton = [self keyButton:@"fn"];
     [_fnButton addTarget:self action:@selector(onFn) forControlEvents:UIControlEventTouchUpInside];
     _fnButton.accessibilityHint = @"Shows or hides the function key row.";
     [_secondaryRow addArrangedSubview:_fnButton];
+    // Up/Down live here with the other navigation keys; Left/Right
+    // stay on the primary row, next to the keys they are used with.
+    [self addArrowKey:_secondaryRow title:@"↑" tag:1];
+    [self addArrowKey:_secondaryRow title:@"↓" tag:2];
     _secondaryRow.hidden = YES;
     [rows addArrangedSubview:_secondaryRow];
 
-    // Primary row: Ctrl Alt Esc Tab More Paste ... four arrows ...
-    // hide-keyboard. Eleven circles, all the same size, all icons
-    // — no words (see keyButton). The diameter is the largest that
-    // fits all 11 in one row (see keyCircleDiameter); the stack
-    // spaces them evenly at 4 pt gaps. Paste is a clipboard icon,
-    // not the word: the word took the most width in the row, and
-    // the icon reads just as clearly.
+    // Primary row: Ctrl Alt Shift Esc Tab More Backspace Return
+    // Left Right hide-keyboard — eleven keys at 33 pt (see
+    // keyCircleDiameter). Paste moved to the secondary row and
+    // Up/Down with it, so the row is back above the 28 pt iOS
+    // minimum without dropping Backspace or Return.
     UIStackView *primary = [[UIStackView alloc] init];
     primary.translatesAutoresizingMaskIntoConstraints = NO;
     primary.axis = UILayoutConstraintAxisHorizontal;
@@ -598,30 +723,38 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [_altButton addTarget:self action:@selector(onAlt) forControlEvents:UIControlEventTouchUpInside];
     _altButton.accessibilityHint = @"Toggles the Alt modifier for the next key. Alt plus a key sends Escape followed by that key.";
     [primary addArrangedSubview:_altButton];
+    _shiftButton = [self keyButton:@"shift"];
+    [_shiftButton addTarget:self action:@selector(onShift) forControlEvents:UIControlEventTouchUpInside];
+    _shiftButton.accessibilityHint = @"Toggles the Shift modifier for the next key.";
+    [primary addArrangedSubview:_shiftButton];
     [self addGhosttyKey:primary title:@"esc" key:GHOSTTY_KEY_ESCAPE];
     [self addGhosttyKey:primary title:@"tab" key:GHOSTTY_KEY_TAB];
     _moreButton = [self keyButton:@"more"];
     [_moreButton addTarget:self action:@selector(onMore) forControlEvents:UIControlEventTouchUpInside];
     _moreButton.accessibilityHint = @"Shows or hides the second key row.";
     [primary addArrangedSubview:_moreButton];
-    // Paste: the clipboard icon (the icon itself is picked in
-    // keyButton). Same action, same chunked paste, same haptics
-    // as before.
-    UIButton *pasteButton = [self keyButton:@"paste"];
-    pasteButton.accessibilityHint = @"Pastes the clipboard into the terminal.";
-    [pasteButton addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
-    [primary addArrangedSubview:pasteButton];
-    // Arrows: four separate circular buttons, left right up down,
-    // each with its own touch target and hold-to-repeat — they used
-    // to share one nested stack squeezed into the leftover width,
-    // which made them the smallest keys in the row.
+    // Backspace and Return on the key row itself: the software
+    // keyboard's keys are hidden behind the toolbar while typing,
+    // and the row had neither.
+    UIButton *backspaceButton = [self keyButton:@"⌫"];
+    [backspaceButton addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+        (void)action;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [[UIDevice currentDevice] playInputClick];
+        [strongSelf keyHaptic];
+        [strongSelf sendBackspace];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [primary addArrangedSubview:backspaceButton];
+    [self addGhosttyKey:primary title:@"⏎" key:GHOSTTY_KEY_ENTER];
+    // Arrows: two separate circular buttons, left and right, each
+    // with its own touch target and hold-to-repeat. Up/Down live
+    // on the secondary row (see above).
     // All four repeat while held. The tag is the direction (0 left,
     // 1 up, 2 down, 3 right), not the position, so the order here
-    // is visual only: left/right next to each other, then up/down.
+    // is visual only: left/right next to each other.
     [self addArrowKey:primary title:@"←" tag:0];
     [self addArrowKey:primary title:@"→" tag:3];
-    [self addArrowKey:primary title:@"↑" tag:1];
-    [self addArrowKey:primary title:@"↓" tag:2];
     UIButton *kbd = [self keyButton:@"⌨"];
     kbd.accessibilityHint = @"Hides the keyboard. Tap the terminal to show it again.";
     [kbd addTarget:self action:@selector(onKeyboard) forControlEvents:UIControlEventTouchUpInside];
@@ -657,10 +790,18 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [_topEdgeFade.bottomAnchor constraintEqualToAnchor:safe.topAnchor constant:TXConfigEdgeFadeHeightPt],
         [_bottomEdgeFade.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_bottomEdgeFade.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_bottomEdgeFade.bottomAnchor constraintEqualToAnchor:toolbar.topAnchor],
-        [_bottomEdgeFade.heightAnchor constraintEqualToConstant:TXConfigEdgeFadeHeightPt],
-        [toolbar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:8],
-        [toolbar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-8],
+        // The fade overlaps 10 pt INTO the toolbar and reaches
+        // full opacity before the toolbar's top edge (see
+        // tx_buildEdgeFades), so text fades out before it can pop
+        // back in through the key-row glass.
+        [_bottomEdgeFade.bottomAnchor constraintEqualToAnchor:toolbar.topAnchor constant:10],
+        [_bottomEdgeFade.heightAnchor constraintEqualToConstant:TXConfigEdgeFadeHeightPt + 10],
+        // Centred as a group: the leading/trailing are lower
+        // bounds only, so in landscape the bar does not stretch
+        // full-width (see the width cap below).
+        [toolbar.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [toolbar.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:8],
+        [toolbar.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-8],
         [rows.leadingAnchor constraintEqualToAnchor:toolbar.leadingAnchor constant:4],
         [rows.trailingAnchor constraintEqualToAnchor:toolbar.trailingAnchor constant:-4],
         [rows.topAnchor constraintEqualToAnchor:toolbar.topAnchor constant:8],
@@ -669,12 +810,25 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [_secondaryRow.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
         [primary.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
     ]];
+    // Landscape width cap: full width in portrait, at most 470 pt
+    // wide in landscape, centred — so the 33 pt keys sit as a group
+    // instead of stretching across ~916 pt with ~54 pt gaps.
+    NSLayoutConstraint *toolbarWidth = [toolbar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor constant:-16];
+    toolbarWidth.priority = UILayoutPriorityDefaultHigh;
+    toolbarWidth.active = YES;
+    NSLayoutConstraint *toolbarMaxWidth = [toolbar.widthAnchor constraintLessThanOrEqualToConstant:470];
+    toolbarMaxWidth.active = YES;
     // The toolbar rides above the software keyboard when it appears.
     _toolbarBottom = [toolbar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-4];
     _toolbarBottom.active = YES;
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillChange:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
+    // Backgrounding clears the same transient input state as
+    // leaving the screen: latched modifiers, the arrow repeat,
+    // and any in-flight paste.
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(tx_appWillResignActive:)
+                                                 name:UIApplicationWillResignActiveNotification object:nil];
     // Tap the terminal to focus the keyboard. (Tap-a-URL is gone
     // with the text view: Ghostty does not expose the text under a
     // tap yet; see the follow-ups.)
@@ -695,7 +849,21 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _selectionLongPress.minimumPressDuration = 0.5;
     _selectionLongPress.allowableMovement = 10;
     _selectionLongPress.cancelsTouchesInView = NO;
+    // One finger only, and this controller as delegate: a
+    // two-finger hold is a pinch, not a selection — the delegate
+    // refuses it in gestureRecognizerShouldBegin:.
+    _selectionLongPress.numberOfTouchesRequired = 1;
+    _selectionLongPress.delegate = self;
     [_output addGestureRecognizer:_selectionLongPress];
+    // The pinch lives inside TXGhosttyView, but its recognizer is
+    // on the same view: find it and take its delegate, so a pinch
+    // never recognises simultaneously with the long-press
+    // selection (see shouldRecognizeSimultaneously…).
+    for (UIGestureRecognizer *recognizer in _output.gestureRecognizers) {
+        if ([recognizer isKindOfClass:[UIPinchGestureRecognizer class]]) {
+            recognizer.delegate = self;
+        }
+    }
     [_output.scrollPanGestureRecognizer requireGestureRecognizerToFail:_selectionLongPress];
     [tap requireGestureRecognizerToFail:_selectionLongPress];
     _selectionMenuInteraction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
@@ -720,6 +888,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // strip and travelling down could dismiss the terminal.
     exitPan.maximumNumberOfTouches = 1;
     [_output addGestureRecognizer:exitPan];
+    _exitPan = exitPan;
     // A hold is a selection, not an exit drag: the exit pan waits
     // for the long press to fail, like the scroll pan and the tap.
     [exitPan requireGestureRecognizerToFail:_selectionLongPress];
@@ -733,9 +902,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // while the guest runs.
     _guestStatusLabel = [[TXPaddedLabel alloc] init];
     _guestStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _guestStatusLabel.backgroundColor = TXThemePillBackground();
+    // Opaque dark fill, not a translucent pill: on a Light terminal
+    // theme the root view behind it is white, and a translucent
+    // fill over white washes the notice out. #E6EDF3 on this fill
+    // passes 4.5:1 on either theme.
+    _guestStatusLabel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1.0];
     _guestStatusLabel.textColor = TXThemeForegroundColor();
-    _guestStatusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _guestStatusLabel.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote].pointSize weight:UIFontWeightMedium];
+    _guestStatusLabel.adjustsFontForContentSizeCategory = YES;
     _guestStatusLabel.textAlignment = NSTextAlignmentCenter;
     _guestStatusLabel.numberOfLines = 3;
     _guestStatusLabel.layer.cornerRadius = TXThemeCornerRadiusPill;
@@ -748,8 +922,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         // the terminal now starts at y=0, so anchoring to it
         // would put the notice under the status bar.
         [_guestStatusLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:60],
-        [_guestStatusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
-        [_guestStatusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [_guestStatusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [_guestStatusLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
 
     // Multiple windows: the session manager (tmux in the guest)
@@ -790,9 +964,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIButton *profileButton = [UIButton buttonWithType:UIButtonTypeSystem];
     profileButton.translatesAutoresizingMaskIntoConstraints = NO;
     [profileButton addTarget:self action:@selector(onSidebarProfile) forControlEvents:UIControlEventTouchUpInside];
-    profileButton.accessibilityLabel = @"About";
+    // VoiceOver reads the identity too, not just the destination:
+    // "About, termx@iphone".
+    profileButton.accessibilityLabel = @"About, termx@iphone";
     profileButton.accessibilityHint = @"Opens the About screen.";
     [_sidebarView addSubview:profileButton];
+    _sidebarProfileButton = profileButton;
     UIView *avatarCircle = [[UIView alloc] init];
     avatarCircle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     avatarCircle.layer.cornerRadius = 22;
@@ -807,7 +984,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     avatarIcon.contentMode = UIViewContentModeScaleAspectFit;
     [avatarCircle addSubview:avatarIcon];
     UILabel *profileName = [[UILabel alloc] init];
-    profileName.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    profileName.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
+    profileName.adjustsFontForContentSizeCategory = YES;
+    profileName.numberOfLines = 0;
     profileName.textColor = [UIColor whiteColor];
     profileName.text = @"termx@iphone";
     profileName.translatesAutoresizingMaskIntoConstraints = NO;
@@ -842,14 +1021,21 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     bannerIcon.contentMode = UIViewContentModeScaleAspectFit;
     [banner addSubview:bannerIcon];
     UILabel *bannerTitle = [[UILabel alloc] init];
-    bannerTitle.font = [UIFont boldSystemFontOfSize:22];
+    bannerTitle.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2].pointSize weight:UIFontWeightBold];
+    bannerTitle.adjustsFontForContentSizeCategory = YES;
+    bannerTitle.numberOfLines = 0;
     bannerTitle.textColor = [UIColor whiteColor];
     bannerTitle.text = @"Debian 13";
     bannerTitle.translatesAutoresizingMaskIntoConstraints = NO;
     [banner addSubview:bannerTitle];
     UILabel *bannerSubtitle = [[UILabel alloc] init];
-    bannerSubtitle.font = [UIFont systemFontOfSize:16];
-    bannerSubtitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.70];
+    bannerSubtitle.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize];
+    bannerSubtitle.adjustsFontForContentSizeCategory = YES;
+    bannerSubtitle.numberOfLines = 0;
+    // Full-opacity white: 70% white on the blue gradient was
+    // 2.59:1 at the top — below 4.5:1 for 16 pt regular text.
+    // Full white on the gradient's mid #2C68E7 is 4.95:1.
+    bannerSubtitle.textColor = [UIColor whiteColor];
     bannerSubtitle.text = @"Linux 6.18 · tmux";
     bannerSubtitle.translatesAutoresizingMaskIntoConstraints = NO;
     [banner addSubview:bannerSubtitle];
@@ -859,7 +1045,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     bannerButton.clipsToBounds = YES;
     bannerButton.translatesAutoresizingMaskIntoConstraints = NO;
     [bannerButton setTitle:@"Log" forState:UIControlStateNormal];
-    bannerButton.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
+    bannerButton.titleLabel.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
+    bannerButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     [bannerButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [bannerButton addTarget:self action:@selector(onOpenEngineLog) forControlEvents:UIControlEventTouchUpInside];
     bannerButton.accessibilityLabel = @"Engine log";
@@ -872,16 +1059,28 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // the same way Grok has both a New conversation item and a
     // compose button.
     UIButton *newWindowRow = [self tx_sidebarNavRowWithSymbol:@"plus" title:@"New Window" action:@selector(onNewSession)];
+    newWindowRow.accessibilityHint = @"Opens a new terminal window.";
     [_sidebarView addSubview:newWindowRow];
     UIButton *filesRow = [self tx_sidebarNavRowWithSymbol:@"folder" title:@"Files" action:@selector(onOpenFiles)];
+    filesRow.accessibilityHint = @"Opens the TermX folder in Files.";
     [_sidebarView addSubview:filesRow];
     UIButton *localhostRow = [self tx_sidebarNavRowWithSymbol:@"globe" title:@"Localhost" action:@selector(onOpenLocalhost)];
+    localhostRow.accessibilityHint = @"Shows the guest's local services.";
     [_sidebarView addSubview:localhostRow];
+    // Startup: the visible way back to the startup screen. The
+    // downward swipe from the top strip still works as the
+    // shortcut, but the only way back must not be an invisible
+    // gesture.
+    UIButton *startupRow = [self tx_sidebarNavRowWithSymbol:@"house" title:@"Startup" action:@selector(onOpenStartup)];
+    startupRow.accessibilityHint = @"Returns to the startup screen.";
+    [_sidebarView addSubview:startupRow];
 
     // "Windows": the section header over the window list, the
     // Grok "Conversations" header's shape.
     UILabel *windowsHeader = [[UILabel alloc] init];
-    windowsHeader.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    windowsHeader.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
+    windowsHeader.adjustsFontForContentSizeCategory = YES;
+    windowsHeader.accessibilityTraits = UIAccessibilityTraitHeader;
     windowsHeader.textColor = TXThemeSecondaryTextColor();
     windowsHeader.text = @"Windows";
     windowsHeader.translatesAutoresizingMaskIntoConstraints = NO;
@@ -892,6 +1091,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIScrollView *sidebarScroll = [[UIScrollView alloc] init];
     sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarScroll];
+    _sidebarScrollView = sidebarScroll;
     _sidebarSessionStack = [[UIStackView alloc] init];
     _sidebarSessionStack.axis = UILayoutConstraintAxisVertical;
     _sidebarSessionStack.spacing = 6;
@@ -910,7 +1110,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     gearButton.accessibilityHint = @"Opens Settings.";
     [bottomBar addSubview:gearButton];
     UIView *searchPill = [[UIView alloc] init];
-    searchPill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    // Opaque dark fill: the translucent fill washed out on a Light
+    // terminal theme, and the #999 placeholder on it was 2.85:1.
+    searchPill.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
     searchPill.layer.cornerRadius = 26;
     searchPill.clipsToBounds = YES;
     searchPill.translatesAutoresizingMaskIntoConstraints = NO;
@@ -924,13 +1126,23 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [searchPill addSubview:searchIcon];
     UITextField *searchField = [[UITextField alloc] init];
     searchField.translatesAutoresizingMaskIntoConstraints = NO;
-    searchField.font = [UIFont systemFontOfSize:17];
+    searchField.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    searchField.adjustsFontForContentSizeCategory = YES;
     searchField.textColor = [UIColor whiteColor];
     searchField.tintColor = [UIColor whiteColor];
-    searchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Search"
+    // The placeholder states the scope ("Search windows"), not
+    // just "Search" — the VoiceOver label already said it.
+    searchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Search windows"
         attributes:@{NSForegroundColorAttributeName: TXThemeSecondaryTextColor()}];
     searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
     searchField.returnKeyType = UIReturnKeySearch;
+    // A filter, not prose: no autocorrection, no capitalisation,
+    // no smart quotes/dashes, or the filter text itself changes
+    // under the user.
+    searchField.autocorrectionType = UITextAutocorrectionTypeNo;
+    searchField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    searchField.smartQuotesType = UITextSmartQuotesTypeNo;
+    searchField.smartDashesType = UITextSmartDashesTypeNo;
     searchField.delegate = self;
     searchField.accessibilityLabel = @"Search windows";
     searchField.accessibilityHint = @"Filters the window list.";
@@ -952,10 +1164,38 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [bottomBar addSubview:composeButton];
 
     _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12];
+    // The sidebar content scrolls as one list: the profile row is
+    // fixed at the top and the bottom bar fixed at the bottom, but
+    // the banner, the nav rows, the Windows header and the window
+    // cards all live inside the scroll view's content stack. In
+    // compact height (landscape, ~430 pt tall) the fixed stack
+    // used to be ~428 pt plus the 64 pt bottom bar, squeezing the
+    // window list to zero height; now the banner and nav rows
+    // scroll with the list instead of fighting it for space.
+    UIStackView *sidebarContentStack = [[UIStackView alloc] init];
+    sidebarContentStack.axis = UILayoutConstraintAxisVertical;
+    sidebarContentStack.spacing = 8;
+    sidebarContentStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [sidebarScroll addSubview:sidebarContentStack];
+    // Re-parenting: these were added to _sidebarView above;
+    // adding them as arranged subviews moves them into the stack.
+    [sidebarContentStack addArrangedSubview:banner];
+    [sidebarContentStack addArrangedSubview:newWindowRow];
+    [sidebarContentStack addArrangedSubview:filesRow];
+    [sidebarContentStack addArrangedSubview:localhostRow];
+    [sidebarContentStack addArrangedSubview:startupRow];
+    [sidebarContentStack addArrangedSubview:windowsHeader];
+    [sidebarContentStack addArrangedSubview:_sidebarSessionStack];
+    [sidebarContentStack setCustomSpacing:20 afterView:banner];
+    [sidebarContentStack setCustomSpacing:24 afterView:startupRow];
+    [sidebarContentStack setCustomSpacing:8 afterView:windowsHeader];
+    _bannerHeightConstraint = [banner.heightAnchor constraintGreaterThanOrEqualToConstant:92];
+    _bannerHeightConstraint.active = YES;
+    _bannerZeroHeightConstraint = [banner.heightAnchor constraintEqualToConstant:0];
     [NSLayoutConstraint activateConstraints:@[
-        [profileButton.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:20],
+        [profileButton.leadingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.leadingAnchor constant:20],
         [profileButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [profileButton.heightAnchor constraintEqualToConstant:56],
+        [profileButton.heightAnchor constraintGreaterThanOrEqualToConstant:56],
         [profileButton.trailingAnchor constraintEqualToAnchor:profileChevron.trailingAnchor],
         [avatarCircle.leadingAnchor constraintEqualToAnchor:profileButton.leadingAnchor],
         [avatarCircle.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
@@ -972,12 +1212,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [profileChevron.widthAnchor constraintEqualToConstant:16],
         [profileChevron.heightAnchor constraintEqualToConstant:16],
         [profileButton.trailingAnchor constraintLessThanOrEqualToAnchor:collapseButton.leadingAnchor constant:-8],
-        [collapseButton.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-20],
+        [collapseButton.trailingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.trailingAnchor constant:-20],
         [collapseButton.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
-        [banner.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
-        [banner.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
-        [banner.topAnchor constraintEqualToAnchor:profileButton.bottomAnchor constant:16],
-        [banner.heightAnchor constraintEqualToConstant:92],
         [bannerGradient.topAnchor constraintEqualToAnchor:banner.topAnchor],
         [bannerGradient.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor],
         [bannerGradient.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
@@ -992,33 +1228,23 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [bannerSubtitle.leadingAnchor constraintEqualToAnchor:bannerTitle.leadingAnchor],
         [bannerSubtitle.topAnchor constraintEqualToAnchor:bannerTitle.bottomAnchor constant:4],
         [bannerSubtitle.trailingAnchor constraintLessThanOrEqualToAnchor:bannerButton.leadingAnchor constant:-8],
+        [bannerSubtitle.bottomAnchor constraintLessThanOrEqualToAnchor:banner.bottomAnchor constant:-16],
         [bannerButton.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-16],
         [bannerButton.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
         [bannerButton.heightAnchor constraintEqualToConstant:44],
         [bannerButton.widthAnchor constraintEqualToConstant:72],
-        [newWindowRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
-        [newWindowRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [newWindowRow.topAnchor constraintEqualToAnchor:banner.bottomAnchor constant:20],
-        [filesRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
-        [filesRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [filesRow.topAnchor constraintEqualToAnchor:newWindowRow.bottomAnchor constant:8],
-        [localhostRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
-        [localhostRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [localhostRow.topAnchor constraintEqualToAnchor:filesRow.bottomAnchor constant:8],
-        [windowsHeader.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:20],
-        [windowsHeader.topAnchor constraintEqualToAnchor:localhostRow.bottomAnchor constant:24],
-        [sidebarScroll.topAnchor constraintEqualToAnchor:windowsHeader.bottomAnchor constant:8],
+        [sidebarScroll.topAnchor constraintEqualToAnchor:profileButton.bottomAnchor constant:8],
         [sidebarScroll.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
         [sidebarScroll.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
         [sidebarScroll.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor constant:-8],
-        [_sidebarSessionStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:16],
-        [_sidebarSessionStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-16],
-        [_sidebarSessionStack.topAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.topAnchor constant:8],
-        [_sidebarSessionStack.bottomAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.bottomAnchor constant:-8],
-        [_sidebarSessionStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-32],
+        [sidebarContentStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:16],
+        [sidebarContentStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [sidebarContentStack.topAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.topAnchor constant:8],
+        [sidebarContentStack.bottomAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.bottomAnchor constant:-8],
+        [sidebarContentStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-32],
         [bottomBar.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
         [bottomBar.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
-        [bottomBar.heightAnchor constraintEqualToConstant:64],
+        [bottomBar.heightAnchor constraintGreaterThanOrEqualToConstant:64],
         _sidebarBottomBarBottomConstraint,
         [gearButton.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
         [gearButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
@@ -1046,7 +1272,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIScreenEdgePanGestureRecognizer *edgePan = [[UIScreenEdgePanGestureRecognizer alloc]
         initWithTarget:self action:@selector(onSidebarEdgePan:)];
     edgePan.edges = UIRectEdgeLeft;
+    edgePan.delegate = self;
     [self.view addGestureRecognizer:edgePan];
+    _sidebarEdgePan = edgePan;
     // Swipe left on the sidebar closes it, the way a sheet
     // dismisses. The delegate keeps it off the bottom bar, so a
     // swipe starting on the search field never closes the sidebar
@@ -1056,8 +1284,24 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     closeSwipe.direction = UISwipeGestureRecognizerDirectionLeft;
     closeSwipe.delegate = self;
     [_sidebarView addGestureRecognizer:closeSwipe];
+    _sidebarCloseSwipe = closeSwipe;
+    // A drag, not just a flick: a slow leftward drag tracks the
+    // panel and dismisses past a distance/velocity threshold
+    // (onSidebarClosePan:). The swipe stays as the flick fallback.
+    UIPanGestureRecognizer *closePan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onSidebarClosePan:)];
+    closePan.delegate = self;
+    [_sidebarView addGestureRecognizer:closePan];
+    _sidebarClosePan = closePan;
 
     [self rebuildSidebarSessions];
+
+    // First paint of the theme-aware chrome (key/top-button
+    // foregrounds, fades) and the Reduce Transparency / Increase
+    // Contrast treatment, from the live settings.
+    [self tx_applyThemeToChrome];
+    [self tx_applyAccessibilityDisplaySettings];
+    [self tx_updateSidebarCompactLayout];
 
     [self termXEngineDidChangeState:_engine.state status:_engine.statusText];
 }
@@ -1103,19 +1347,24 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [_topEdgeFadeView.bottomAnchor constraintEqualToAnchor:_topEdgeFade.bottomAnchor],
     ]];
     [self.view addSubview:_topEdgeFade];
-    // Bottom strip: transparent at its top, fading to opaque at
-    // the very bottom (the key row). The fade starts late (the
-    // top three quarters stay clear) so scrolling text stays
-    // readable as it approaches the key row and fades out as it
-    // reaches it; the text behind the key row itself shows
-    // through the bar's glass, dimmed, below the fade.
+    // Bottom strip: transparent at its top, fading to opaque
+    // before the toolbar's top edge — the strip overlaps 10 pt
+    // into the toolbar (see viewDidLoad), and the opaque stop sits
+    // at 80% of the strip, so text is fully faded out by the time
+    // it reaches the glass instead of popping back in through it
+    // dimmed. Lengthening the strip upward instead would only move
+    // the pop point.
+    // The fade starts late (the top half stays clear) so scrolling
+    // text stays readable as it approaches the key row.
     _bottomEdgeFade = [[UIView alloc] init];
     _bottomEdgeFade.translatesAutoresizingMaskIntoConstraints = NO;
     _bottomEdgeFade.userInteractionEnabled = NO;
     _bottomEdgeFadeView = [[TXEdgeFadeView alloc] init];
     _bottomEdgeFadeView.translatesAutoresizingMaskIntoConstraints = NO;
-    // The fade starts late (the top three quarters stay clear).
-    _bottomEdgeFadeView.locations = @[@0, @0.75, @1];
+    // The fade starts late (the top half stays clear) and reaches
+    // full opacity at 80% of the strip — above the toolbar's top
+    // edge, since the strip overlaps 10 pt into the toolbar.
+    _bottomEdgeFadeView.locations = @[@0, @0.55, @0.80];
     _bottomEdgeFadeView.alphas = @[@0, @0, @1];
     [_bottomEdgeFade addSubview:_bottomEdgeFadeView];
     [NSLayoutConstraint activateConstraints:@[
@@ -1137,7 +1386,10 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 // have — there is no layer, no blur, no mask and no image to
 // keep in sync.
 - (void)tx_updateEdgeFadeColors {
-    UIColor *bg = TXTerminalThemeBackgroundColor();
+    // The color is the background Ghostty actually loaded, from
+    // the config file — not the selected theme (see
+    // tx_effectiveTerminalBackgroundColor).
+    UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
     if (_topEdgeFadeView) {
         _topEdgeFadeView.fadeColor = bg;
         [_topEdgeFadeView setNeedsDisplay];
@@ -1167,13 +1419,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         rowHeight = gridHeight / rows;
     } else {
         // The grid has not reported yet (the resize callback is
-        // async). Fall back to the font size, which underestimates
-        // the real row height, so the prompt lands a row or two
-        // low — still visible below the buttons, never hidden
-        // behind them.
-        rowHeight = TXTermFontSize();
+        // async). Fall back to the font size times the line
+        // height (1.2): the bare font size underestimates the real
+        // cell height, so the prompt landed a row or two low.
+        rowHeight = TXTermFontSize() * 1.2;
     }
-    if (rowHeight <= 0) rowHeight = TXTermFontSize();
+    if (rowHeight <= 0) rowHeight = TXTermFontSize() * 1.2;
     NSUInteger n = (NSUInteger)ceil(targetY / rowHeight);
     if (rows > 0 && n >= rows) n = rows - 1;
     return n;
@@ -1206,6 +1457,11 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [_output setFocused:YES];
+    // Pick up a hand-edited ghostty-config.conf (a background line
+    // changed in Files while this screen was away): the fades and
+    // root view re-derive from the file Ghostty loaded.
+    [self tx_applyThemeToChrome];
+    [self tx_updateTerminalAccessibilityValue];
     // Edge fade frames, for diagnosis: the fades are drawn in
     // drawRect now (the image versions failed four times in
     // different ways), so if they still do not show, the log
@@ -1290,14 +1546,24 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
                 : @"\x1B[2J\x1B[3J\x1B[H";
             [strongSelf->_output feedGuestOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
             // The shell prompt is only ever printed by the shell
-            // itself, never by the boot log, so "@iphone:" in the
-            // buffer means the guest reached the shell and is idle
-            // at the prompt.
+            // itself, never by the boot log — but only when it is
+            // the prompt: a substring search for "@iphone:" anywhere
+            // would fire on any boot-log line containing it. The
+            // check is anchored to the last non-empty line starting
+            // with "termx@iphone:", the prompt's own shape.
             NSData *buffer = [strongSelf->_engine bufferedConsoleOutput];
-            NSData *marker = [NSData dataWithBytes:"@iphone:" length:8];
-            BOOL hasPrompt = buffer.length >= marker.length &&
-                [buffer rangeOfData:marker options:0
-                              range:NSMakeRange(0, buffer.length)].location != NSNotFound;
+            NSString *bufferText = [[NSString alloc] initWithData:buffer encoding:NSUTF8StringEncoding];
+            BOOL hasPrompt = NO;
+            if (bufferText) {
+                NSArray<NSString *> *bufferLines = [bufferText componentsSeparatedByString:@"\n"];
+                for (NSInteger li = (NSInteger)bufferLines.count - 1; li >= 0; li--) {
+                    NSString *line = [bufferLines[li] stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (!line.length) continue;
+                    hasPrompt = [line hasPrefix:@"termx@iphone:"];
+                    break;
+                }
+            }
             if (hasPrompt) {
                 uint8_t nl = '\n';
                 [strongSelf->_engine sendConsoleInput:[NSData dataWithBytes:&nl length:1]];
@@ -1309,6 +1575,16 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [_output setFocused:NO];
+    // Leaving the screen clears transient input state: latched
+    // modifiers (their teal tint would otherwise survive unseen),
+    // the arrow repeat, an in-flight paste, and a selection
+    // autoscroll.
+    [self stopKeyRepeat];
+    [self releaseCtrl];
+    [self releaseAlt];
+    [self releaseShift];
+    [self tx_cancelPaste];
+    [self tx_stopSelectionAutoscroll];
 }
 
 // VoiceOver label for a key title: the glyphs and abbreviations
@@ -1321,6 +1597,9 @@ static NSString *TXKeyAccessibilityLabel(NSString *title) {
     if ([title isEqualToString:@"⌨"]) return @"Hide keyboard";
     if ([title isEqualToString:@"ctrl"]) return @"Control";
     if ([title isEqualToString:@"alt"]) return @"Alt";
+    if ([title isEqualToString:@"shift"]) return @"Shift";
+    if ([title isEqualToString:@"⌫"]) return @"Backspace";
+    if ([title isEqualToString:@"⏎"]) return @"Return";
     if ([title isEqualToString:@"esc"]) return @"Escape";
     if ([title isEqualToString:@"tab"]) return @"Tab";
     if ([title isEqualToString:@"more"]) return @"More keys";
@@ -1366,6 +1645,7 @@ static UIImage *TXKeyIconForTitle(NSString *title) {
 static NSString *TXKeyGlyphForTitle(NSString *title) {
     if ([title isEqualToString:@"ctrl"]) return @"⌃";
     if ([title isEqualToString:@"alt"]) return @"⌥";
+    if ([title isEqualToString:@"shift"]) return @"⇧";
     if ([title isEqualToString:@"esc"]) return @"⎋";
     if ([title isEqualToString:@"tab"]) return @"⇥";
     if ([title isEqualToString:@"home"]) return @"↖";
@@ -1377,30 +1657,34 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 }
 
 // The key circle diameter: the largest uniform circle that fits
-// all 11 primary keys in one row. The toolbar is 8 pt in from
-// each screen edge, the rows have 4 pt insets, the gaps are 4 pt:
-// (portrait width - 16 - 8 - 40) / 11. On a 430 pt screen that
-// is 33 pt, close to the send button's ~36 pt. Computed from the
-// screen, so it adapts to narrower phones instead of overflowing.
+// the widest row — 11 keys on the primary row (the secondary has
+// 10, the Fn row scrolls). The toolbar is 8 pt in from each screen
+// edge, the rows have 4 pt insets, the gaps are 4 pt:
+// (portrait width - 16 - 8 - 40) / 11. On a 430 pt screen that is
+// 33 pt, back above the 28 pt iOS minimum. Computed from the
+// screen, so it adapts to narrower phones — and floored at 28 pt:
+// keys are never smaller than the minimum, under any circumstance.
 - (CGFloat)keyCircleDiameter {
     CGFloat portraitWidth = MIN(UIScreen.mainScreen.bounds.size.width,
                                 UIScreen.mainScreen.bounds.size.height);
-    return floor((portraitWidth - 16 - 8 - 40) / 11.0);
+    return MAX(28, floor((portraitWidth - 16 - 8 - 40) / 11.0));
 }
 
 - (UIButton *)keyButton:(NSString *)title {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    // A circular glass key, the send button's shape: one glass
-    // circle, the same diameter for every key, with an icon or a
-    // single glyph inside — never a word. Text labels have
+    // A plain key, not a glass key: the toolbar behind it is the
+    // one glass surface, and a glass button on glass doubled the
+    // ring. The key is a tinted icon or a single glyph inside a
+    // plain configuration — never a word. Text labels have
     // different widths, which is why the keys came out different
-    // sizes and "more" wrapped, then truncated. The system draws
-    // the icon over its own glass and gives the press response,
-    // so a key never renders as an empty circle. The Ctrl/Alt
-    // latch still reads: setToggle tints the glass teal through
-    // the configuration's baseBackgroundColor.
-    UIButtonConfiguration *config = [UIButtonConfiguration glassButtonConfiguration];
+    // sizes and "more" wrapped, then truncated. The foreground
+    // follows the terminal theme (black glyphs on a Light theme,
+    // white on dark — see tx_chromeForegroundColor). The Ctrl/Alt
+    // latch still reads: setToggle tints the key teal through the
+    // configuration's baseBackgroundColor, with a border as the
+    // second cue.
+    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
     UIImage *icon = TXKeyIconForTitle(title);
     NSString *glyph = nil;
     if (icon) {
@@ -1409,7 +1693,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         glyph = TXKeyGlyphForTitle(title);
         config.title = glyph;
     }
-    config.baseForegroundColor = [UIColor whiteColor];
+    config.baseForegroundColor = [self tx_chromeForegroundColor];
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     // Single glyphs at 18 pt like the keyboard's own symbols;
@@ -1433,26 +1717,95 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     b.accessibilityLabel = TXKeyAccessibilityLabel(title);
     b.accessibilityHint = @"Sends this key to the terminal.";
     b.accessibilityTraits = UIAccessibilityTraitButton;
+    if (!_keyButtons) _keyButtons = [NSMutableArray array];
+    [_keyButtons addObject:b];
     return b;
 }
 
 // A light tap for a key press. The generator is prepared again
-// after each impact, so the next press is ready.
+// after each impact, so the next press is ready. Gated on the
+// TXHapticsEnabled setting (default YES): when off, no haptic
+// fires from any of the five generators.
 - (void)keyHaptic {
+    if (![self tx_hapticsEnabled]) return;
     [_keyHaptic impactOccurred];
     [_keyHaptic prepare];
 }
 
 // The latched modifiers as a Ghostty modifier mask, for the key
-// calls below. A latched Ctrl or Alt applies to the next key press
-// and releases — the release paths in sendGhosttyKey/sendTextData/
-// sendBackspace and the typing delegate use releaseCtrl/releaseAlt
-// below, not the button actions.
+// calls below. A latched Ctrl, Alt or Shift applies to the next key
+// press and releases — the release paths in sendGhosttyKey/
+// sendBackspace and the typing delegate use releaseCtrl/releaseAlt/
+// releaseShift below, not the button actions.
 - (ghostty_input_mods_e)latchedMods {
     ghostty_input_mods_e mods = GHOSTTY_MODS_NONE;
     if (_ctrlLatched) mods |= GHOSTTY_MODS_CTRL;
     if (_altLatched) mods |= GHOSTTY_MODS_ALT;
+    if (_shiftLatched) mods |= GHOSTTY_MODS_SHIFT;
     return mods;
+}
+
+// Whether the guest can take input at all: only while it is
+// Running. During boot the guest is not at a prompt yet, and
+// after it stops or fails KernEngine drops input silently — so
+// every send path checks this first and shows feedback instead
+// of dropping a keystroke with no trace.
+- (BOOL)tx_engineAcceptsInput {
+    return _engine.state == TermXStateRunning;
+}
+
+// The feedback for a dropped keystroke/paste: a transient notice
+// over the terminal ("Guest is still booting" / "Guest is not
+// running"), shown only when the guest-dead notice is not already
+// up, and hidden again after 1.5 s unless a newer notice or the
+// dead notice has replaced it.
+- (void)tx_showInputDroppedFeedback {
+    if (_guestStatusLabel && !_guestStatusLabel.hidden) return;
+    NSString *message = (_engine.state == TermXStateBooting)
+        ? @"Guest is still booting — input ignored"
+        : @"Guest is not running — input ignored";
+    _guestStatusLabel.text = message;
+    _guestStatusLabel.hidden = NO;
+    NSUInteger generation = ++_inputDroppedFeedbackGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (generation != strongSelf->_inputDroppedFeedbackGeneration) return;
+        if (![strongSelf->_guestStatusLabel.text isEqualToString:message]) return;
+        strongSelf->_guestStatusLabel.hidden = YES;
+    });
+}
+
+// Backgrounding: same transient-input cleanup as leaving the
+// screen (see viewWillDisappear:).
+- (void)tx_appWillResignActive:(NSNotification *)note {
+    (void)note;
+    [self stopKeyRepeat];
+    [self releaseCtrl];
+    [self releaseAlt];
+    [self releaseShift];
+    [self tx_cancelPaste];
+    [self tx_stopSelectionAutoscroll];
+}
+
+// Invalidate the in-flight paste, if any: its next chunk sees a
+// stale generation and stops. Called on dismiss, window switch,
+// guest death and resign-active.
+- (void)tx_cancelPaste {
+    _pasteGeneration++;
+    _pasteInFlight = NO;
+}
+
+// Feed live output the controller held while the surface was
+// unsized (see kernEngineDidReceiveConsoleOutput:). Live bytes,
+// fed live — never through the replay path.
+- (void)tx_flushHeldLiveOutput {
+    if (!_pendingLiveOutput.length) return;
+    if (_output.viewportRows == 0) return;
+    NSData *data = [_pendingLiveOutput copy];
+    [_pendingLiveOutput setLength:0];
+    [_output feedGuestOutput:data];
 }
 
 // A special key (arrows, Esc, Tab, Backspace, Enter) through
@@ -1469,69 +1822,49 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 }
 
 - (void)sendGhosttyKey:(ghostty_input_key_e)key withFeedback:(BOOL)feedback {
+    [self tx_sendGhosttyKey:key mods:[self latchedMods] withFeedback:feedback];
+}
+
+// A special key with an explicit modifier mask: the latched
+// modifiers for key-row keys, or latched + hardware modifiers
+// for a hardware-keyboard command. Gated on the guest Running;
+// the latches release on use either way.
+- (void)tx_sendGhosttyKey:(ghostty_input_key_e)key mods:(ghostty_input_mods_e)mods withFeedback:(BOOL)feedback {
+    _userHasTyped = YES;
+    if (![self tx_engineAcceptsInput]) {
+        [self tx_showInputDroppedFeedback];
+        [self releaseAlt];
+        [self releaseCtrl];
+        [self releaseShift];
+        return;
+    }
     if (feedback) {
         [[UIDevice currentDevice] playInputClick];
         [self keyHaptic];
     }
-    [_output sendKey:key mods:[self latchedMods]];
+    [_output sendKey:key mods:mods];
     [self releaseAlt];
     [self releaseCtrl];
+    [self releaseShift];
 }
 
-// A key button's bytes as text through Ghostty (Home, End, PgUp,
-// PgDn, Del, F1-F12): the legacy byte sequences are preserved
-// exactly, and Ghostty forwards them to the guest. Alt prefixes
-// ESC to the next input (the standard terminal Alt behaviour), and
-// a latched Ctrl releases here, or it would leak into the next
-// typed letter and turn it into a control byte the user never
-// asked for. (Typing a letter goes through the text-field delegate,
-// not here, so the Ctrl+letter path is untouched.)
-- (void)sendTextData:(NSData *)data {
-    [self sendTextData:data withFeedback:YES];
-}
-
-- (void)sendTextData:(NSData *)data withFeedback:(BOOL)feedback {
-    if (feedback) {
-        [[UIDevice currentDevice] playInputClick];
-        [self keyHaptic];
-    }
-    if (_altLatched) {
-        [_output sendText:@"\x1B"];
-        [self releaseAlt];
-    }
-    [self releaseCtrl];
-    if (!data.length) return;
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (text.length) [_output sendText:text];
-}
-
-// Backspace: the Backspace key through Ghostty, with a latched Alt
-// as the Alt modifier (readline deletes the previous word). A
-// latched Ctrl releases here, or it would stay latched and turn
-// the next typed letter into a control byte.
+// Backspace: the Backspace key through Ghostty, with the latched
+// modifiers (a latched Alt reads as delete-word in readline). The
+// latches release here, or they would stay latched and turn the
+// next typed letter into a control byte. Gated on the guest
+// Running, like every other send path.
 - (void)sendBackspace {
+    if (![self tx_engineAcceptsInput]) {
+        [self tx_showInputDroppedFeedback];
+        [self releaseAlt];
+        [self releaseCtrl];
+        [self releaseShift];
+        return;
+    }
     [_output sendKey:GHOSTTY_KEY_BACKSPACE mods:[self latchedMods]];
     [self releaseAlt];
     [self releaseCtrl];
-}
-
-// A key button that sends its bytes as text (Home, End, PgUp,
-// PgDn, Del). Esc and Tab are not here: they go through
-// addGhosttyKey, so Ghostty produces their sequences.
-- (void)addKey:(UIStackView *)row title:(NSString *)title bytes:(const char *)bytes length:(size_t)length {
-    UIButton *b = [self keyButton:title];
-    NSData *data = [NSData dataWithBytes:bytes length:length];
-    // Weak capture: the button retains the action, the action retains
-    // this block, and a strong self here would retain the VC — a cycle
-    // dealloc never breaks. Same pattern as the arrow-repeat timer.
-    __weak typeof(self) weakSelf = self;
-    [b addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-        (void)action;
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf sendTextData:data];
-    }] forControlEvents:UIControlEventTouchUpInside];
-    [row addArrangedSubview:b];
+    [self releaseShift];
 }
 
 // A key button that sends a Ghostty key (Esc, Tab).
@@ -1573,13 +1906,15 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // Arrow key repeat (NewTerm 2.4): a tap sends once, holding repeats
 // after 0.4 s at 12 Hz, so scrolling through shell history does not
-// need a tap per line.
+// need a tap per line. The repeat belongs to the button being held:
+// a lift on one arrow never stops another arrow's repeat.
 - (void)arrowTouchDown:(UIButton *)sender {
+    _repeatButton = sender;
     [self startKeyRepeat:[self arrowKeyForTag:sender.tag]];
 }
 
 - (void)arrowTouchUp:(UIButton *)sender {
-    (void)sender;
+    if (_repeatButton && _repeatButton != sender) return;
     [self stopKeyRepeat];
 }
 
@@ -1606,18 +1941,25 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)stopKeyRepeat {
     [_repeatTimer invalidate];
     _repeatTimer = nil;
+    _repeatButton = nil;
 }
 
 - (void)setToggle:(UIButton *)button on:(BOOL)on {
     // The toggle state lives on `selected`. The visual is a tint
-    // on the glass configuration: teal when latched, no tint when
-    // not, so the key stays glass in both states. The press
-    // response is the glass button's own. VoiceOver reads the
+    // on the plain configuration: teal when latched, no tint when
+    // not. Tint alone is not the whole cue: a latched key also
+    // gets a 1.5 pt border, so the state does not depend on color
+    // alone. On a Light theme the latch is a darker teal (#0F766E):
+    // the standard teal is 2.6:1 on white. VoiceOver reads the
     // value as On/Off.
     button.selected = on;
     UIButtonConfiguration *config = [button.configuration copy];
-    config.baseBackgroundColor = on ? TXThemeAccentColor() : nil;
+    config.baseBackgroundColor = on ? [self tx_latchColor] : nil;
     button.configuration = config;
+    button.layer.cornerRadius = [self keyCircleDiameter] / 2;
+    button.layer.borderWidth = on ? 1.5 : 0;
+    button.layer.borderColor = [[self tx_chromeForegroundColor] colorWithAlphaComponent:0.6].CGColor;
+    button.clipsToBounds = YES;
     button.accessibilityValue = on ? @"On" : @"Off";
 }
 
@@ -1628,39 +1970,19 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // renders as a circle), so it floats over the terminal with
 // exactly one glass layer. Used only where there is no glass
 // container behind the button — the top panel and + buttons.
-// Inside a glass surface (the sidebar panel) use
-// plainIconButtonWithSymbol instead, or the ring doubles.
+// Inside a glass surface use a plain configuration (see
+// keyButton:) instead, or the ring doubles.
 - (UIButton *)glassCircleButtonWithSymbol:(NSString *)symbol action:(SEL)action {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config = [UIButtonConfiguration glassButtonConfiguration];
     config.image = [UIImage systemImageNamed:symbol withConfiguration:
         [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]];
-    config.baseForegroundColor = [UIColor whiteColor];
+    // Theme-aware: black on a Light terminal theme, white on dark.
+    config.baseForegroundColor = [self tx_chromeForegroundColor];
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     b.configuration = config;
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [NSLayoutConstraint activateConstraints:@[
-        [b.widthAnchor constraintEqualToConstant:44],
-        [b.heightAnchor constraintEqualToConstant:44],
-    ]];
-    return b;
-}
-
-- (UIButton *)plainIconButtonWithSymbol:(NSString *)symbol action:(SEL)action {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.translatesAutoresizingMaskIntoConstraints = NO;
-    // A plain icon on the glass surface behind it — never a glass
-    // button of its own. The sidebar panel is one glass surface;
-    // a glass button inside it adds a second glass edge, the
-    // double ring the user saw on the + and panel buttons. A system button dims its image on highlight, so
-    // the press still reads, and the haptic is in the action.
-    // 44 pt, the same size as the old circle buttons.
-    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]]
-       forState:UIControlStateNormal];
-    b.tintColor = [UIColor whiteColor];
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [NSLayoutConstraint activateConstraints:@[
         [b.widthAnchor constraintEqualToConstant:44],
@@ -1707,13 +2029,15 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     icon.contentMode = UIViewContentModeScaleAspectFit;
     [row addSubview:icon];
     UILabel *label = [[UILabel alloc] init];
-    label.font = [UIFont systemFontOfSize:26 weight:UIFontWeightRegular];
+    label.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2].pointSize weight:UIFontWeightRegular];
+    label.adjustsFontForContentSizeCategory = YES;
+    label.numberOfLines = 0;
     label.textColor = [UIColor whiteColor];
     label.text = title;
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:label];
     [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintEqualToConstant:56],
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:56],
         [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
         [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
         [icon.widthAnchor constraintEqualToConstant:28],
@@ -1732,16 +2056,19 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // or closing a session. Each action fires exactly one of these;
 // the more specific one wins, so a tap never double-fires.
 - (void)chromeLightHaptic {
+    if (![self tx_hapticsEnabled]) return;
     [_chromeLightHaptic impactOccurred];
     [_chromeLightHaptic prepare];
 }
 
 - (void)chromeMediumHaptic {
+    if (![self tx_hapticsEnabled]) return;
     [_chromeMediumHaptic impactOccurred];
     [_chromeMediumHaptic prepare];
 }
 
 - (void)chromeSelectionHaptic {
+    if (![self tx_hapticsEnabled]) return;
     [_chromeSelectionHaptic selectionChanged];
     [_chromeSelectionHaptic prepare];
 }
@@ -1754,12 +2081,30 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)setSidebarVisible:(BOOL)visible animated:(BOOL)animated {
     if (visible == _sidebarVisible) return;
     _sidebarVisible = visible;
+    // The sidebar is a full-screen opaque panel: pause Ghostty's
+    // frame tick while it covers the terminal, resume on close.
+    [_output setCovered:visible];
     if (visible) {
         // The keyboard would cover the sidebar's bottom bar; dismiss
         // it while the sidebar is open. Tapping the search pill
         // brings it back for filtering.
         [self.view endEditing:YES];
-        if (animated) {
+        // Latched modifiers hide behind the full-screen sidebar:
+        // release them now, or a Ctrl latched before opening
+        // silently turns the next typed letter into a control byte.
+        // The arrow repeat stops too — a held arrow under the
+        // sidebar must not keep sending.
+        [self stopKeyRepeat];
+        [self releaseCtrl];
+        [self releaseAlt];
+        [self releaseShift];
+        // Cards stagger in on the first open only, and never under
+        // Reduce Motion (cards arrive already in place). The
+        // stagger used to replay on every open for a list the user
+        // had already seen — with 10 windows the last card was
+        // still animating ~1 s after opening.
+        if (animated && !UIAccessibilityIsReduceMotionEnabled() && !_sidebarHasOpenedOnce) {
+            _sidebarHasOpenedOnce = YES;
             // Cards stagger in: each starts slightly left and
             // transparent, then springs to place one after another,
             // so the list reads as arriving with the panel.
@@ -1783,9 +2128,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         }
     } else {
         // A closed sidebar forgets the search filter, so the list
-        // is whole again next time it opens.
+        // is whole again next time it opens. The bottom bar's
+        // keyboard lift goes back to its resting constant too, and
+        // the search field resigns — otherwise a lift from the last
+        // search stays stale under the next open.
         _sidebarSearchText = nil;
         _sidebarSearchField.text = nil;
+        [_sidebarSearchField resignFirstResponder];
+        _sidebarBottomBarBottomConstraint.constant = -12;
         [self rebuildSidebarSessions];
     }
     // Full width: the closed constant is the live width, not a
@@ -1803,11 +2153,19 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             // sidebar is gone.
             [self->_input becomeFirstResponder];
         }
+        // VoiceOver: announce the layout change, focused on the
+        // first sidebar element when opening, the Sessions button
+        // when closing.
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,
+            visible ? (id)self->_sidebarProfileButton : (id)self->_panelButton);
     };
-    if (animated) {
+    // Reduce Motion: open instantly, no 0.5 s spring. Damping 1.0,
+    // not 0.8: a sidebar slide is not momentum-driven, so a
+    // critically damped spring settles cleaner.
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         // Spring, not a hard cut: the panel slides with a soft
         // spring, the way a split-view sidebar moves.
-        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0 options:UIViewAnimationOptionCurveEaseOut animations:animations completion:completion];
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionCurveEaseOut animations:animations completion:completion];
     } else {
         animations();
         completion(YES);
@@ -1828,10 +2186,55 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self setSidebarVisible:NO animated:YES];
 }
 
+// A leftward drag on the sidebar closes it, tracking the panel:
+// the panel follows the finger, and past 80 pt (or a fast flick
+// past 30 pt) it dismisses; otherwise it springs back. The swipe
+// stays as the flick fallback.
+- (void)onSidebarClosePan:(UIPanGestureRecognizer *)pan {
+    switch (pan.state) {
+        case UIGestureRecognizerStateChanged: {
+            CGFloat tx = [pan translationInView:_sidebarView].x;
+            if (tx < 0) {
+                _sidebarLeadingConstraint.constant = tx;
+                [self.view layoutIfNeeded];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled: {
+            CGFloat tx = [pan translationInView:_sidebarView].x;
+            CGFloat vx = [pan velocityInView:_sidebarView].x;
+            if ((tx < -80 || (vx < -500 && tx < -30)) && _sidebarVisible) {
+                [self setSidebarVisible:NO animated:YES];
+            } else {
+                _sidebarLeadingConstraint.constant = 0;
+                if (UIAccessibilityIsReduceMotionEnabled()) {
+                    [self.view layoutIfNeeded];
+                } else {
+                    [UIView animateWithDuration:0.25 animations:^{
+                        [self.view layoutIfNeeded];
+                    }];
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 // The profile row: opens About, the guest's identity screen.
 - (void)onSidebarProfile {
     [self chromeLightHaptic];
     [self tx_presentSidebarDetail:[[TXAboutViewController alloc] init]];
+}
+
+// The Startup nav row: the visible way back to the startup
+// screen. The downward swipe from the top strip stays as the
+// shortcut.
+- (void)onOpenStartup {
+    [self chromeLightHaptic];
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 // Present a sidebar destination (About, engine log, Localhost)
@@ -1878,7 +2281,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)tx_sidebarKeyboardWillShow:(NSNotification *)note {
     if (!_sidebarVisible) return;
     CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGFloat kbHeight = CGRectGetHeight(endFrame);
+    // The keyboard frame is in screen coordinates and can be
+    // empty or off-screen (an undocked/split keyboard, or a
+    // hardware keyboard with no software keyboard at all): use
+    // only the part that actually overlaps this view, and do
+    // nothing when there is none.
+    CGRect inView = [self.view convertRect:endFrame fromView:nil];
+    CGFloat kbHeight = CGRectGetHeight(CGRectIntersection(inView, self.view.bounds));
+    if (kbHeight <= 0) return;
     NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     UIViewAnimationOptions curve = (UIViewAnimationOptions)([note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16);
     _sidebarBottomBarBottomConstraint.constant = -(kbHeight - self.view.safeAreaInsets.bottom + 12);
@@ -1899,6 +2309,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 - (void)onSidebarEdgePan:(UIScreenEdgePanGestureRecognizer *)pan {
     if (pan.state == UIGestureRecognizerStateRecognized) {
+        // Already open: setSidebarVisible: would early-return, but
+        // the haptic must not fire for a no-op.
+        if (_sidebarVisible) return;
         [self chromeSelectionHaptic];
         [self setSidebarVisible:YES animated:YES];
     }
@@ -1934,23 +2347,38 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         BOOL selected = (i == _sessionManager.currentIndex);
         UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
         card.translatesAutoresizingMaskIntoConstraints = NO;
+        // Selected card: a stronger fill (white 0.22, not 0.11)
+        // plus a teal leading indicator. The 0.11 fill was 1.23:1
+        // against the black sidebar, and Semibold vs Regular was
+        // the only other cue.
         card.backgroundColor = selected
-            ? [UIColor colorWithWhite:0.11 alpha:1.0]
+            ? [UIColor colorWithWhite:0.22 alpha:1.0]
             : [UIColor clearColor];
         card.layer.cornerRadius = 16;
         card.clipsToBounds = YES;
         card.tag = (NSInteger)i;
         [card addTarget:self action:@selector(onSelectSession:) forControlEvents:UIControlEventTouchUpInside];
-        card.accessibilityLabel = session.displayName;
+        // VoiceOver reads the tmux name too: the sublabel below
+        // was never read.
+        card.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", session.displayName, session.tmuxName];
         card.accessibilityHint = @"Switches to this terminal window.";
+        UIView *selectedIndicator = [[UIView alloc] init];
+        selectedIndicator.backgroundColor = TXThemeAccentColor();
+        selectedIndicator.translatesAutoresizingMaskIntoConstraints = NO;
+        selectedIndicator.hidden = !selected;
+        [card addSubview:selectedIndicator];
         UILabel *name = [[UILabel alloc] init];
-        name.font = [UIFont systemFontOfSize:20 weight:selected ? UIFontWeightSemibold : UIFontWeightRegular];
+        name.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:selected ? UIFontWeightSemibold : UIFontWeightRegular];
+        name.adjustsFontForContentSizeCategory = YES;
+        name.numberOfLines = 2;
         name.textColor = [UIColor whiteColor];
         name.text = session.displayName;
         name.translatesAutoresizingMaskIntoConstraints = NO;
         [card addSubview:name];
         UILabel *detail = [[UILabel alloc] init];
-        detail.font = [UIFont systemFontOfSize:15];
+        detail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        detail.adjustsFontForContentSizeCategory = YES;
+        detail.numberOfLines = 2;
         detail.textColor = TXThemeSecondaryTextColor();
         detail.text = session.tmuxName;
         detail.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1969,23 +2397,30 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         closeButton.hidden = (sessions.count <= 1);
         [card addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [card.heightAnchor constraintEqualToConstant:68],
+            [card.heightAnchor constraintGreaterThanOrEqualToConstant:68],
+            [selectedIndicator.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+            [selectedIndicator.widthAnchor constraintEqualToConstant:4],
+            [selectedIndicator.topAnchor constraintEqualToAnchor:card.topAnchor],
+            [selectedIndicator.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
             [name.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
             [name.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
             [name.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
             [detail.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
             [detail.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:2],
             [detail.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
+            [detail.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-12],
             [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8],
             [closeButton.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-            [closeButton.widthAnchor constraintEqualToConstant:32],
-            [closeButton.heightAnchor constraintEqualToConstant:32],
+            // 44 pt hit target, the HIG minimum; the glyph stays 13 pt.
+            [closeButton.widthAnchor constraintEqualToConstant:44],
+            [closeButton.heightAnchor constraintEqualToConstant:44],
         ]];
         [_sidebarSessionStack addArrangedSubview:card];
     }
     if (filtering && shown == 0) {
         UILabel *empty = [[UILabel alloc] init];
-        empty.font = [UIFont systemFontOfSize:17];
+        empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        empty.adjustsFontForContentSizeCategory = YES;
         empty.textColor = TXThemeSecondaryTextColor();
         empty.text = [NSString stringWithFormat:@"No windows match \"%@\"", filter];
         empty.numberOfLines = 0;
@@ -2000,22 +2435,26 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 - (void)onSelectSession:(UIButton *)sender {
     [self chromeSelectionHaptic];
+    [self tx_cancelPaste];
     [_sessionManager switchToSessionAtIndex:(NSUInteger)sender.tag];
     [self setSidebarVisible:NO animated:YES];
 }
 
 - (void)onCloseSession:(UIButton *)sender {
     [self chromeMediumHaptic];
+    [self tx_cancelPaste];
     [_sessionManager closeSessionAtIndex:(NSUInteger)sender.tag];
 }
 
 - (void)onNewSession {
     [self chromeMediumHaptic];
-    [_sessionManager createSession];
-    // A new session is the current one: close the sidebar so the
-    // user lands in it. (If the sidebar was closed, this is a
-    // no-op.)
-    if (_sidebarVisible) [self setSidebarVisible:NO animated:YES];
+    [self tx_cancelPaste];
+    // Only close the sidebar when creation actually started:
+    // createSession returns NO when it no-ops (a start already in
+    // flight, or the shell not at a prompt — the manager alerts),
+    // and the user stays in the sidebar then.
+    BOOL started = [_sessionManager createSession];
+    if (started && _sidebarVisible) [self setSidebarVisible:NO animated:YES];
 }
 
 // Settings, Swipterm's style: a grouped table in a navigation
@@ -2088,20 +2527,229 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // The terminal theme changed live (TXGhosttyView reloadConfig
 // posts this after pushing the new config): repaint the root
-// view in the new theme's background color, so the key row and
-// the strip behind the top buttons follow the terminal color at
-// once instead of staying black until a restart.
+// view, the key/top-button foregrounds and the fades in the new
+// theme's colors, so the chrome follows the terminal at once
+// instead of staying black until a restart.
 - (void)terminalThemeDidChange:(NSNotification *)note {
     (void)note;
-    self.view.backgroundColor = TXTerminalThemeBackgroundColor();
+    [self tx_applyThemeToChrome];
+    [self tx_applyAccessibilityDisplaySettings];
+}
+
+// The background color Ghostty actually loaded: the `background =`
+// line in Documents/ghostty-config.conf, last one wins (the same
+// file ghostty_config_load_file reads in reloadConfig). The
+// selected theme alone is not enough: if the user hand-edits
+// `background =` in Files, Ghostty renders the hand-edited color
+// while the theme default would keep the fades and root view on
+// the old one, and the opaque end of each fade would mismatch the
+// terminal background. Falls back to the selected theme when the
+// file has no background line (or cannot be read).
+- (UIColor *)tx_effectiveTerminalBackgroundColor {
+    NSString *content = [NSString stringWithContentsOfFile:TXTerminalThemeConfigPath()
+                                                    encoding:NSUTF8StringEncoding error:nil];
+    UIColor *found = nil;
+    for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![trimmed hasPrefix:@"background"]) continue;
+        NSString *rest = [[trimmed substringFromIndex:@"background".length]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![rest hasPrefix:@"="]) continue; // "background-opacity" is not the background
+        NSString *value = [[rest substringFromIndex:1]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (value.length != 7 || ![value hasPrefix:@"#"]) continue;
+        unsigned int rgb = 0;
+        if (sscanf([value UTF8String] + 1, "%06x", &rgb) != 1) continue;
+        found = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                green:((rgb >> 8) & 0xFF) / 255.0
+                                 blue:(rgb & 0xFF) / 255.0
+                                alpha:1.0];
+    }
+    return found ?: TXTerminalThemeBackgroundColor();
+}
+
+// Whether the effective terminal background is light, by relative
+// luminance (Rec. 709). The chrome foreground, latch color and
+// status bar style all key off this one test.
+- (BOOL)tx_isLightTheme {
+    UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (![bg getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.5;
+}
+
+// The chrome foreground for the terminal background's luminance:
+// black glyphs on light themes, white on dark. White key glyphs
+// on glass over a white terminal were ~1.1:1.
+- (UIColor *)tx_chromeForegroundColor {
+    return [self tx_isLightTheme] ? [UIColor blackColor] : [UIColor whiteColor];
+}
+
+// The latched-modifier tint: Andarium teal on dark themes, a
+// darker teal (#0F766E) on light ones — the standard teal is
+// 2.6:1 on white.
+- (UIColor *)tx_latchColor {
+    if ([self tx_isLightTheme]) {
+        return [UIColor colorWithRed:0x0F / 255.0 green:0x76 / 255.0 blue:0x6E / 255.0 alpha:1.0];
+    }
+    return TXThemeAccentColor();
+}
+
+// Repaint every piece of chrome from the effective terminal
+// background: the root view, the key and top-button foregrounds,
+// and the edge fades. Called on theme change, on appear (a
+// hand-edited config file), and once at the end of viewDidLoad.
+- (void)tx_applyThemeToChrome {
+    UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
+    self.view.backgroundColor = bg;
+    UIColor *fg = [self tx_chromeForegroundColor];
+    for (UIButton *key in _keyButtons) {
+        UIButtonConfiguration *config = [key.configuration copy];
+        config.baseForegroundColor = fg;
+        key.configuration = config;
+    }
+    if (_panelButton) {
+        UIButtonConfiguration *config = [_panelButton.configuration copy];
+        config.baseForegroundColor = fg;
+        _panelButton.configuration = config;
+    }
+    if (_addButton) {
+        UIButtonConfiguration *config = [_addButton.configuration copy];
+        config.baseForegroundColor = fg;
+        _addButton.configuration = config;
+    }
     [self tx_updateEdgeFadeColors];
+    [self setNeedsStatusBarAppearanceUpdate];
+}
+
+// Reduce Transparency / Increase Contrast treatment for the
+// chrome. Under Reduce Transparency the toolbar glass is hidden
+// for an opaque fill (theme background), the keys get an opaque
+// fill, and the top buttons get an opaque circular backing —
+// translucent glass stays translucent otherwise. Under Increase
+// Contrast the toolbar and the keys gain a 1 pt border.
+- (void)tx_applyAccessibilityDisplaySettings {
+    BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
+    BOOL increaseContrast = UIAccessibilityDarkerSystemColorsEnabled();
+    UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
+    UIColor *fg = [self tx_chromeForegroundColor];
+    if (_toolbarGlass) _toolbarGlass.hidden = reduceTransparency;
+    if (_toolbar) {
+        _toolbar.backgroundColor = reduceTransparency ? bg : [UIColor clearColor];
+        _toolbar.layer.borderWidth = increaseContrast ? 1 : 0;
+        _toolbar.layer.borderColor = [[fg colorWithAlphaComponent:0.4] CGColor];
+    }
+    UIColor *keyFill = [self tx_isLightTheme]
+        ? [UIColor colorWithWhite:0.92 alpha:1.0]
+        : [UIColor colorWithWhite:0.15 alpha:1.0];
+    for (UIButton *key in _keyButtons) {
+        UIButtonConfiguration *config = [key.configuration copy];
+        if (reduceTransparency) {
+            config.baseBackgroundColor = key.selected ? [self tx_latchColor] : keyFill;
+        } else {
+            config.baseBackgroundColor = key.selected ? [self tx_latchColor] : nil;
+        }
+        key.configuration = config;
+        key.layer.cornerRadius = [self keyCircleDiameter] / 2;
+        key.layer.borderWidth = increaseContrast ? 1 : (key.selected ? 1.5 : 0);
+        key.layer.borderColor = [[fg colorWithAlphaComponent:0.6] CGColor];
+        key.clipsToBounds = YES;
+    }
+    if (_panelButton) {
+        _panelButton.backgroundColor = reduceTransparency ? keyFill : [UIColor clearColor];
+        _panelButton.layer.cornerRadius = 22;
+        _panelButton.clipsToBounds = YES;
+    }
+    if (_addButton) {
+        _addButton.backgroundColor = reduceTransparency ? keyFill : [UIColor clearColor];
+        _addButton.layer.cornerRadius = 22;
+        _addButton.clipsToBounds = YES;
+    }
+}
+
+- (void)tx_accessibilityDisplaySettingsDidChange:(NSNotification *)note {
+    (void)note;
+    [self tx_applyAccessibilityDisplaySettings];
+}
+
+- (void)tx_contentSizeCategoryDidChange:(NSNotification *)note {
+    (void)note;
+    // The chrome labels scale themselves (adjustsFontForContentSize
+    // Category); the window cards are rebuilt, so their labels pick
+    // up the new text style sizes too.
+    [self rebuildSidebarSessions];
+}
+
+// In compact height (landscape) the banner collapses to nothing,
+// leaving more of the window list visible. The banner and nav rows
+// already scroll with the list (see viewDidLoad), so this is extra
+// room, not the fix itself.
+- (void)tx_updateSidebarCompactLayout {
+    if (!_bannerHeightConstraint || !_bannerZeroHeightConstraint) return;
+    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+    _bannerHeightConstraint.active = !compact;
+    _bannerZeroHeightConstraint.active = compact;
+    UIView *banner = (UIView *)_bannerHeightConstraint.firstItem;
+    banner.hidden = compact;
+}
+
+// The terminal's VoiceOver value: the visible screen's last eight
+// non-empty lines (the prompt line and the most recent output).
+// Coalesced to at most one update per 0.3 s — output arrives in
+// bursts, and visibleScreenText reads the Ghostty surface each time.
+- (void)tx_updateTerminalAccessibilityValue {
+    if (_terminalAXUpdatePending) return;
+    _terminalAXUpdatePending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_terminalAXUpdatePending = NO;
+        NSString *text = [strongSelf->_output visibleScreenText] ?: @"";
+        NSMutableArray<NSString *> *kept = [NSMutableArray array];
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (trimmed.length) [kept addObject:trimmed];
+        }
+        while (kept.count > 8) [kept removeObjectAtIndex:0];
+        strongSelf->_output.accessibilityValue = [kept componentsJoinedByString:@"\n"];
+    });
+}
+
+// The haptics gate: the TXHapticsEnabled setting (default YES,
+// registered in viewDidLoad). Every haptic call site goes through
+// keyHaptic / the chrome haptics / the bell block, and each checks
+// this — when off, no haptic fires.
+- (BOOL)tx_hapticsEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"TXHapticsEnabled"];
+}
+
+// After a rotation the grid reflows and the prompt is no longer
+// guaranteed to sit below the top chrome. Re-home the cursor to
+// the recomputed prompt row — only if no user input has happened
+// yet, so a typed command is never disturbed. Best effort and
+// cosmetic by design.
+- (void)tx_repositionBootPromptIfNeeded {
+    if (!_didClearScreenOnBoot || _userHasTyped) return;
+    NSUInteger promptRow = [self tx_bootPromptRow];
+    NSString *seq = promptRow > 0
+        ? [NSString stringWithFormat:@"\x1B[H\x1B[%luB", (unsigned long)promptRow]
+        : @"\x1B[H";
+    [_output feedGuestOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
+}
+
+// The status bar follows the terminal theme: Info.plist forces
+// LightContent, which is white-on-white on a Light theme. Dark
+// content on light themes, light content on dark ones.
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return [self tx_isLightTheme] ? UIStatusBarStyleDarkContent : UIStatusBarStyleLightContent;
 }
 
 #pragma mark - Actions
 
 // The toggles: tap to latch, tap again (or use it) to release. The
-// release paths in sendGhosttyKey/sendTextData/sendBackspace/onPaste
-// and the typing delegate use releaseCtrl/releaseAlt below, not
+// release paths in sendGhosttyKey/sendBackspace/onPaste and the
+// typing delegate use releaseCtrl/releaseAlt/releaseShift below, not
 // these — these are the button actions, and they also give the haptic.
 - (void)onCtrl {
     _ctrlLatched = !_ctrlLatched;
@@ -2113,6 +2761,18 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (!_ctrlLatched) return;
     _ctrlLatched = NO;
     [self setToggle:_ctrlButton on:NO];
+}
+
+- (void)onShift {
+    _shiftLatched = !_shiftLatched;
+    [self setToggle:_shiftButton on:_shiftLatched];
+    [self keyHaptic];
+}
+
+- (void)releaseShift {
+    if (!_shiftLatched) return;
+    _shiftLatched = NO;
+    [self setToggle:_shiftButton on:NO];
 }
 
 - (void)onAlt {
@@ -2128,6 +2788,11 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 }
 
 - (void)onMore {
+    // Opening a row grows the toolbar upward over grid rows that
+    // were visible, so the prompt can end up behind the glass.
+    // There is no scroll compensation: TXGhosttyView exposes no
+    // scroll API, and the viewport cannot hold the prompt above
+    // the toolbar (see TXGhosttyView.h) — accepted as designed.
     _secondaryRow.hidden = !_secondaryRow.hidden;
     [self setToggle:_moreButton on:!_secondaryRow.hidden];
     [self keyHaptic];
@@ -2149,22 +2814,61 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // terminal has that mode on, so a paste into a shell does not run
 // until the user confirms, and a paste into a TUI is one operation.
 // The guest tty input buffer is 4096 bytes, so a paste larger than
-// that loses its tail if it goes in one write: split it into 512
-// character chunks, one per run-loop turn, so the line discipline
-// drains between writes. The chunk boundary never splits a UTF-16
-// surrogate pair. The Ctrl latch releases once, on the first chunk,
-// the way sendGhosttyKey does for a key button — not once per chunk.
+// that loses its tail if it goes in one write: split it into
+// TXConfigPasteChunkBytes-byte chunks, one per run-loop turn, so the
+// line discipline drains between writes. The chunk boundary never
+// splits a UTF-8 sequence or a UTF-16 surrogate pair. One paste at
+// a time: a second paste while one is in flight is ignored, and a
+// generation token stops a paste cancelled by a dismiss, a window
+// switch, a guest death or a resign-active. The latches release
+// once, at the start — not once per chunk.
 - (void)onPaste {
+    if (_pasteInFlight) return; // a paste is already running
     NSString *text = [UIPasteboard generalPasteboard].string;
     if (text.length == 0) return;
-    // A paste is not a key: a latched modifier releases once, on
-    // the first chunk, the way sendGhosttyKey does for a key button —
-    // not once per chunk.
+    if (![self tx_engineAcceptsInput]) {
+        [self tx_showInputDroppedFeedback];
+        return;
+    }
+    // A full-screen app with mouse reporting on reads the keyboard
+    // itself: the paste may land as keystrokes instead of pasted
+    // text. Confirm first. (Whether bracketed paste is on is not
+    // visible from the controller, so any mouse-captured paste asks.)
+    if ([_output isMouseCaptured]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Paste into this app?"
+                                                                       message:@"This app is reading the keyboard directly, so the paste may arrive as keystrokes instead of pasted text."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"Paste" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+            (void)action;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) [strongSelf tx_beginPaste:text];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self tx_beginPaste:text];
+}
+
+// Start a paste: take the generation, release the latched modifiers
+// once, and send the first chunk. No scroll-to-bottom happens here:
+// TXGhosttyView exposes no scroll API, so a paste while scrolled
+// back echoes out of view until the user scrolls down — that needs
+// a scrollToBottom on the view.
+- (void)tx_beginPaste:(NSString *)text {
+    if (_pasteInFlight) return;
+    _pasteInFlight = YES;
+    _pasteGeneration++;
     [self releaseCtrl];
     [self releaseAlt];
+    [self releaseShift];
+    // A paste made while scrolled back into history lands unseen;
+    // jump to the bottom first so the pasted text is on screen.
+    [_output scrollToBottom];
     [[UIDevice currentDevice] playInputClick];
     [self keyHaptic];
-    [self sendPasteChunk:text offset:0];
+    [self sendPasteChunk:text offset:0 generation:_pasteGeneration];
 }
 
 // Copy: the visible screen to the clipboard. Ghostty does not
@@ -2184,41 +2888,73 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self keyHaptic];
     // Brief confirmation, the Log screen's pattern (TXLogViewController
     // copyTapped): the button reads "Copied" for 1.5 s, then goes
-    // back to "copy". The button itself is the feedback — a toast
-    // would need a new view for one word.
-    [_copyButton setTitle:@"Copied" forState:UIControlStateNormal];
+    // back to its icon. The title is swapped through the button
+    // configuration, not setTitle: — on a configuration button
+    // setTitle: writes into the configuration, so restoring with
+    // setTitle:@"copy" left a permanent "copy" text label next to
+    // the icon after the first Copy. Restoring the saved
+    // configuration removes the label entirely.
+    UIButtonConfiguration *savedConfig = [_copyButton.configuration copy];
+    UIButtonConfiguration *copiedConfig = [savedConfig copy];
+    copiedConfig.title = @"Copied";
+    _copyButton.configuration = copiedConfig;
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Copied");
     // Generation token: a second tap must not have its "Copied"
     // cut short by the first tap's timer. Only the latest tap's
-    // timer restores the title, so it runs its full 1.5 s.
+    // timer restores the configuration, so it runs its full 1.5 s.
     NSUInteger generation = ++_copyFeedbackGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (generation != strongSelf->_copyFeedbackGeneration) return;
-        [strongSelf->_copyButton setTitle:@"copy" forState:UIControlStateNormal];
+        strongSelf->_copyButton.configuration = savedConfig;
     });
 }
 
 // One chunk of a paste, then the next chunk on the next run-loop
 // turn (dispatch_async on the main queue). Sending the whole paste
 // in one write overflows the guest tty's 4096-byte input buffer.
-- (void)sendPasteChunk:(NSString *)text offset:(NSUInteger)offset {
-    if (offset >= text.length) return;
-    NSUInteger len = MIN(512, text.length - offset);
-    if (offset + len < text.length) {
-        // Do not split a UTF-16 surrogate pair across chunks.
-        unichar last = [text characterAtIndex:offset + len - 1];
-        if (last >= 0xD800 && last <= 0xDBFF) len -= 1;
+// A stale generation means the paste was cancelled: stop.
+- (void)sendPasteChunk:(NSString *)text offset:(NSUInteger)offset generation:(NSUInteger)generation {
+    if (generation != _pasteGeneration) return;
+    if (offset >= text.length) {
+        _pasteInFlight = NO;
+        return;
     }
+    // Chunk by TXConfigPasteChunkBytes of UTF-8, never splitting a
+    // UTF-8 sequence or a UTF-16 surrogate pair.
+    NSUInteger len = 0;
+    NSUInteger bytes = 0;
+    while (offset + len < text.length && bytes < TXConfigPasteChunkBytes) {
+        unichar c = [text characterAtIndex:offset + len];
+        NSUInteger charBytes = 0;
+        NSUInteger units = 1;
+        if (c >= 0xD800 && c <= 0xDBFF && offset + len + 1 < text.length) {
+            unichar c2 = [text characterAtIndex:offset + len + 1];
+            if (c2 >= 0xDC00 && c2 <= 0xDFFF) { charBytes = 4; units = 2; }
+            else charBytes = 3;
+        } else if (c < 0x80) {
+            charBytes = 1;
+        } else if (c < 0x800) {
+            charBytes = 2;
+        } else {
+            charBytes = 3;
+        }
+        if (bytes + charBytes > TXConfigPasteChunkBytes) break;
+        bytes += charBytes;
+        len += units;
+    }
+    if (len == 0) { _pasteInFlight = NO; return; } // unreachable: one char is at most 4 bytes
     [_output pasteText:[text substringWithRange:NSMakeRange(offset, len)]];
     if (offset + len < text.length) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf) [strongSelf sendPasteChunk:text offset:offset + len];
+            if (strongSelf) [strongSelf sendPasteChunk:text offset:offset + len generation:generation];
         });
+    } else {
+        _pasteInFlight = NO;
     }
 }
 
@@ -2263,6 +2999,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     NSString *pasteboardString = [UIPasteboard generalPasteboard].string;
     BOOL hasPaste = pasteboardString != nil && pasteboardString.length > 0;
     if (!hasSelection && !hasPaste) return;
+    // Clamp the anchor: a menu at the lift point can sit under the
+    // key row or the keyboard, or off the top under the status bar.
+    // Keep it on screen and above the toolbar's top edge.
+    CGFloat minY = self.view.safeAreaInsets.top + 8;
+    CGFloat maxY = self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 8;
+    if (_toolbar) maxY = MIN(maxY, CGRectGetMinY(_toolbar.frame) - 8);
+    point.y = MAX(minY, MIN(point.y, maxY));
+    point.x = MAX(8, MIN(point.x, self.view.bounds.size.width - 8));
     _selectionMenuPoint = point;
     UIEditMenuConfiguration *config = [UIEditMenuConfiguration
         configurationWithIdentifier:@"termx-selection"
@@ -2274,11 +3018,22 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     CGPoint point = [press locationInView:_output];
     switch (press.state) {
         case UIGestureRecognizerStateBegan: {
+            // Stop any flick momentum first: a scroll still gliding
+            // under the finger would fight the selection.
+            [_output stopScrollMomentum];
+            // A two-finger hold is a pinch, not a selection (the
+            // delegate refuses it in gestureRecognizerShouldBegin:,
+            // but a second finger can land after Began).
+            if (press.numberOfTouches > 1) {
+                _selectionDragActive = NO;
+                return;
+            }
             // A full-screen app with mouse reporting on tracks the
             // mouse itself and Ghostty does no selection: offer
             // Paste only, with no selection.
             if ([_output isMouseCaptured]) {
                 _selectionDragActive = NO;
+                [self keyHaptic];
                 [self tx_showSelectionMenuAtPoint:point];
                 return;
             }
@@ -2294,12 +3049,25 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             // hide it while the drag extends the selection; it
             // comes back when the finger lifts.
             [_selectionMenuInteraction dismissMenu];
+            _selectionDragPoint = point;
             [_output extendSelectionToPoint:point];
+            // Near the top/bottom edge, keep extending at the edge
+            // while the finger holds there, so the selection
+            // autoscrolls instead of stopping at the viewport.
+            CGFloat height = _output.bounds.size.height;
+            if (point.y < 60) {
+                [self tx_startSelectionAutoscroll:-1];
+            } else if (point.y > height - 60) {
+                [self tx_startSelectionAutoscroll:1];
+            } else {
+                [self tx_stopSelectionAutoscroll];
+            }
             break;
         }
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed: {
+            [self tx_stopSelectionAutoscroll];
             if (!_selectionDragActive) break;
             _selectionDragActive = NO;
             [_output endSelectionDrag];
@@ -2309,6 +3077,43 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         default:
             break;
     }
+}
+
+// Drag-to-edge autoscroll while extending a selection: a timer
+// re-extends the selection at the edge point (20 pt inside the
+// edge) until the finger moves away or lifts. TXGhosttyView
+// exposes no scroll API, so the autoscroll drives the drag point
+// itself; whether the viewport follows depends on Ghostty's
+// mouse-drag handling at the edge.
+- (void)tx_startSelectionAutoscroll:(CGFloat)direction {
+    if (_selectionAutoscrollTimer && _selectionAutoscrollDirection == direction) return;
+    [self tx_stopSelectionAutoscroll];
+    _selectionAutoscrollDirection = direction;
+    __weak typeof(self) weakSelf = self;
+    _selectionAutoscrollTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf tx_selectionAutoscrollTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_selectionAutoscrollTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)tx_selectionAutoscrollTick {
+    if (!_selectionDragActive) {
+        [self tx_stopSelectionAutoscroll];
+        return;
+    }
+    CGFloat height = _output.bounds.size.height;
+    CGPoint point = _selectionDragPoint;
+    point.y = (_selectionAutoscrollDirection < 0) ? 20 : height - 20;
+    [_output extendSelectionToPoint:point];
+}
+
+- (void)tx_stopSelectionAutoscroll {
+    [_selectionAutoscrollTimer invalidate];
+    _selectionAutoscrollTimer = nil;
+    _selectionAutoscrollDirection = 0;
 }
 
 // The menu's contents: Copy when there is a selection, Paste when
@@ -2370,31 +3175,52 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // The exit drag: a downward pan that begins in the top strip of the
 // terminal returns to the startup screen, where Stop, Logs, Install
-// and Boot live. While the guest-dead notice is visible the top
-// requirement is relaxed: the user is almost always pinned at the
-// bottom when the guest dies, and the notice tells them to swipe
-// down to return, so the drag must work from any scroll position
-// then. The drag only fires when it BEGAN at the bottom of the
-// scrollback: a scroll through the history that lands at the
-// bottom is a scroll, not an exit, so the at-bottom state is
-// captured at Began, not read at Ended. (The scroll pan on the
-// terminal yields a downward drag from the top strip at the
-// bottom, so the two never fight over the same drag.)
+// and Boot live. The strip sits below the safe area —
+// [safeAreaInsets.top, safeAreaInsets.top + 44] — not at y < 44:
+// the output starts at the screen top, so y < 44 is inside the
+// status-bar / Notification Center zone and nearly unreachable.
+// The start is the true touch start (captured in
+// shouldReceiveTouch: before the recognizer moves ~10 pt), or the
+// Ended location minus the translation when that capture missed.
+// While the guest-dead notice is visible the top requirement is
+// relaxed: the user is almost always pinned at the bottom when the
+// guest dies, and the notice tells them to swipe down to return,
+// so the drag must work from any scroll position then. The drag
+// only fires when it BEGAN at the bottom of the scrollback: a
+// scroll through the history that lands at the bottom is a scroll,
+// not an exit, so the at-bottom state is captured at Began, not
+// read at Ended. (The scroll pan on the terminal yields a downward
+// drag from the top strip at the bottom, so the two never fight
+// over the same drag.)
 - (void)onExitPan:(UIPanGestureRecognizer *)pan {
     switch (pan.state) {
         case UIGestureRecognizerStateBegan:
-            _exitPanStart = [pan locationInView:_output];
+            // Do not clear _exitPanTouchStartValid here:
+            // shouldReceiveTouch: ran before Began and already
+            // captured the true start for this drag.
             _exitPanBeganAtBottom = [_output isScrolledToBottom];
             break;
         case UIGestureRecognizerStateEnded: {
             CGPoint translation = [pan translationInView:_output];
+            CGPoint endPoint = [pan locationInView:_output];
+            CGPoint startPoint = _exitPanTouchStartValid
+                ? _exitPanTouchStart
+                : CGPointMake(endPoint.x - translation.x, endPoint.y - translation.y);
+            _exitPanTouchStartValid = NO;
+            CGFloat safeTop = self.view.safeAreaInsets.top;
+            BOOL startedInStrip = (startPoint.y >= safeTop &&
+                startPoint.y < safeTop + TXConfigExitPanTopStripPt);
             BOOL guestDead = _guestStatusLabel && !_guestStatusLabel.hidden;
-            if ((_exitPanStart.y < TXConfigExitPanTopStripPt || guestDead) && translation.y > TXConfigExitPanTranslationThresholdPt &&
+            if ((startedInStrip || guestDead) && translation.y > TXConfigExitPanTranslationThresholdPt &&
                 fabs(translation.y) > fabs(translation.x) && (_exitPanBeganAtBottom || guestDead)) {
                 [self dismissViewControllerAnimated:YES completion:nil];
             }
             break;
         }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            _exitPanTouchStartValid = NO;
+            break;
         default:
             break;
     }
@@ -2402,19 +3228,56 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // Let the exit pan watch touches alongside the terminal's own
 // gestures, so a drag can be both a scroll and a candidate exit.
+// Two pairs never run together: a close swipe/pan must not also
+// scroll the sidebar list, a scroll pan must not also open the
+// sidebar from the left edge, and a pinch must not also select
+// a word. (Either delegate returning NO blocks simultaneity, so
+// the controller's NO is enough even where the other
+// recognizer's delegate is TXGhosttyView.)
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    (void)gestureRecognizer; (void)otherGestureRecognizer;
+    BOOL gestureIsClose = (gestureRecognizer == _sidebarCloseSwipe || gestureRecognizer == _sidebarClosePan);
+    BOOL otherIsClose = (otherGestureRecognizer == _sidebarCloseSwipe || otherGestureRecognizer == _sidebarClosePan);
+    if ((gestureIsClose && otherGestureRecognizer == _sidebarScrollView.panGestureRecognizer) ||
+        (otherIsClose && gestureRecognizer == _sidebarScrollView.panGestureRecognizer)) {
+        return NO;
+    }
+    if ((gestureRecognizer == _output.scrollPanGestureRecognizer && otherGestureRecognizer == _sidebarEdgePan) ||
+        (otherGestureRecognizer == _output.scrollPanGestureRecognizer && gestureRecognizer == _sidebarEdgePan)) {
+        return NO;
+    }
+    if ((gestureRecognizer == _selectionLongPress && [otherGestureRecognizer isKindOfClass:[UIPinchGestureRecognizer class]]) ||
+        (otherGestureRecognizer == _selectionLongPress && [gestureRecognizer isKindOfClass:[UIPinchGestureRecognizer class]])) {
+        return NO;
+    }
     return YES;
 }
 
-// The sidebar's swipe-to-close must not fire from the bottom bar:
-// a swipe starting on the search field, the gear or the compose
-// button would close the sidebar while the user is trying to use
-// it. Touches anywhere else in the sidebar may close it.
+// A two-finger hold is a pinch, not a selection: the long press
+// refuses to begin once a second finger is down. (The pinch
+// recognizer itself has this controller as its delegate, so the
+// pinch-vs-long-press simultaneity above applies to it too.)
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == _selectionLongPress) {
+        return ((UILongPressGestureRecognizer *)gestureRecognizer).numberOfTouches <= 1;
+    }
+    return YES;
+}
+
+// The sidebar's swipe/pan-to-close must not fire from the bottom
+// bar: a swipe starting on the search field, the gear or the
+// compose button would close the sidebar while the user is trying
+// to use it. Touches anywhere else in the sidebar may close it.
+// The exit pan's true touch start is captured here, before the
+// recognizer has moved ~10 pt.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    (void)gestureRecognizer;
-    if (touch.view && _sidebarBottomBar && [touch.view isDescendantOfView:_sidebarBottomBar]) return NO;
+    if (gestureRecognizer == _sidebarCloseSwipe || gestureRecognizer == _sidebarClosePan) {
+        if (touch.view && _sidebarBottomBar && [touch.view isDescendantOfView:_sidebarBottomBar]) return NO;
+    }
+    if (gestureRecognizer == _exitPan) {
+        _exitPanTouchStart = [touch locationInView:_output];
+        _exitPanTouchStartValid = YES;
+    }
     return YES;
 }
 
@@ -2428,6 +3291,20 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         CGFloat sidebarWidth = self.view.bounds.size.width;
         if (sidebarWidth > 0) _sidebarLeadingConstraint.constant = -sidebarWidth;
     }
+    // A size change is a rotation: re-home the boot prompt row if
+    // no user input has happened yet (see
+    // tx_repositionBootPromptIfNeeded), and collapse the sidebar
+    // banner in compact height.
+    CGSize size = self.view.bounds.size;
+    if (_lastLayoutSize.width > 0 && !CGSizeEqualToSize(size, _lastLayoutSize)) {
+        [self tx_repositionBootPromptIfNeeded];
+    }
+    _lastLayoutSize = size;
+    [self tx_updateSidebarCompactLayout];
+    // The surface is sized on layout: feed any live output the
+    // controller held while it was unsized (see
+    // kernEngineDidReceiveConsoleOutput:).
+    [self tx_flushHeldLiveOutput];
 }
 
 #pragma mark - Engine delegate
@@ -2450,6 +3327,8 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // in engine.log. (State changes can arrive off the main thread,
     // hence the dispatch.)
     if (state == TermXStateFailed || state == TermXStateStopped) {
+        // The guest is dead: an in-flight paste has nowhere to go.
+        [self tx_cancelPaste];
         NSString *headline = state == TermXStateFailed
             ? @"Guest failed — swipe down to return"
             : @"Guest stopped — swipe down to return";
@@ -2459,6 +3338,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_guestStatusLabel.text = text;
             self->_guestStatusLabel.hidden = NO;
+            // VoiceOver: the notice appears with no announcement
+            // otherwise — the screen just goes dead silently.
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
         });
     }
 }
@@ -2467,17 +3349,51 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // The runtime calls this on its own thread; Ghostty is only ever
     // fed on the main thread, so keep the whole block there.
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self->_output feedGuestOutput:data];
+        // Live output before the surface is sized must NOT go
+        // through feedGuestOutput: TXGhosttyView buffers it in the
+        // same _pendingOutput as the boot-log replay, and the flush
+        // always uses write_buffer_replay — so live DSR/DA/CPR
+        // replies would be dropped. Hold live bytes here and feed
+        // them live once the viewport reports rows (flushed from
+        // viewDidLayoutSubviews and here). The boot-log replay in
+        // viewDidLoad still goes through feedGuestOutputReplay:.
+        if (self->_output.viewportRows == 0) {
+            if (!self->_pendingLiveOutput) self->_pendingLiveOutput = [NSMutableData data];
+            [self->_pendingLiveOutput appendData:data];
+        } else {
+            [self tx_flushHeldLiveOutput];
+            [self->_output feedGuestOutput:data];
+        }
+        // VoiceOver: publish the new visible screen (coalesced).
+        [self tx_updateTerminalAccessibilityValue];
         // Sessions: while a tmux start is pending, "command not
         // found" means tmux is not installed (see the manager).
-        // And a fresh "Debian GNU/Linux" login banner while tmux
-        // was running means the guest rebooted, so tmux is gone
-        // and the session list goes back to one plain shell.
         [self->_sessionManager checkConsoleOutputForTmuxFailure:data];
+        // A reboot means tmux is gone and the session list goes
+        // back to one plain shell — but only on a real login
+        // banner, not on any chunk that happens to contain the
+        // string (cat /etc/os-release prints it too). The banner
+        // is "Debian GNU/Linux" followed by a login prompt, and it
+        // may be split across chunks, so the tail is buffered and
+        // the match runs over tail + chunk.
         if (self->_sessionManager.tmuxStarted) {
-            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (text && [text rangeOfString:@"Debian GNU/Linux"].location != NSNotFound) {
-                [self->_sessionManager resetToSingleSession];
+            if (!self->_rebootBannerTail) self->_rebootBannerTail = [NSMutableData data];
+            [self->_rebootBannerTail appendData:data];
+            const NSUInteger tailCap = 4096;
+            if (self->_rebootBannerTail.length > tailCap) {
+                [self->_rebootBannerTail replaceBytesInRange:NSMakeRange(0, self->_rebootBannerTail.length - tailCap)
+                                                   withBytes:NULL length:0];
+            }
+            NSString *tailText = [[NSString alloc] initWithData:self->_rebootBannerTail encoding:NSUTF8StringEncoding];
+            if (tailText) {
+                NSRange banner = [tailText rangeOfString:@"Debian GNU/Linux"];
+                if (banner.location != NSNotFound) {
+                    NSString *afterBanner = [tailText substringFromIndex:banner.location];
+                    if ([afterBanner rangeOfString:@"login:"].location != NSNotFound) {
+                        [self->_sessionManager resetToSingleSession];
+                        [self->_rebootBannerTail setLength:0];
+                    }
+                }
             }
         }
     });
@@ -2497,15 +3413,76 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         [textField resignFirstResponder];
         return NO;
     }
-    [_output sendKey:GHOSTTY_KEY_ENTER mods:[self latchedMods]];
-    [self releaseAlt];
-    [self releaseCtrl];
+    [self tx_sendEnter];
     return NO;
+}
+
+// One Enter, with the dedupe: textFieldShouldReturn: and the "\n"
+// branch below can both fire for a single Return press, so a
+// second Enter within 250 ms of the first is dropped. (Rapid
+// deliberate double-Returns are slower than that.)
+- (void)tx_sendEnter {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - _lastEnterSentAt < 0.25) return;
+    _lastEnterSentAt = now;
+    [self tx_sendEnterNow];
+}
+
+// An Enter with no dedupe: the newline segments of typed
+// multi-line text (see tx_sendTypedText:).
+- (void)tx_sendEnterNow {
+    [self sendGhosttyKey:GHOSTTY_KEY_ENTER];
+}
+
+// Typed text on the key path, split on newlines: TXGhosttyView's
+// sendTypedText: diverts any string containing a newline to the
+// text path (a paste), and keys its encoder off the first scalar
+// only. Each segment goes per character on the key path, with an
+// Enter between segments. A latched Shift uppercases typed
+// letters (the software keyboard does not know about the key-row
+// latch); the latches release after the text.
+- (void)tx_sendTypedText:(NSString *)text {
+    _userHasTyped = YES;
+    ghostty_input_mods_e mods = (_altLatched ? GHOSTTY_MODS_ALT : GHOSTTY_MODS_NONE);
+    NSString *normalized = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    if (_shiftLatched) {
+        NSMutableString *shifted = [normalized mutableCopy];
+        for (NSUInteger i = 0; i < shifted.length; i++) {
+            unichar c = [shifted characterAtIndex:i];
+            if (c >= 'a' && c <= 'z') {
+                [shifted replaceCharactersInRange:NSMakeRange(i, 1)
+                                       withString:[NSString stringWithFormat:@"%C", (unichar)(c - 'a' + 'A')]];
+            }
+        }
+        normalized = shifted;
+    }
+    NSArray<NSString *> *lines = [normalized componentsSeparatedByString:@"\n"];
+    for (NSUInteger li = 0; li < lines.count; li++) {
+        if (li > 0) [self tx_sendEnterNow];
+        NSString *line = lines[li];
+        [line enumerateSubstringsInRange:NSMakeRange(0, line.length)
+                                 options:NSStringEnumerationByComposedCharacterSequences
+                              usingBlock:^(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+            (void)substringRange; (void)enclosingRange; (void)stop;
+            [self->_output sendTypedText:substring mods:mods];
+        }];
+    }
+    [self releaseAlt];
+    [self releaseShift];
 }
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range
     replacementString:(NSString *)string {
-    (void)textField;
+    // The sidebar search field is a real text field: its keystrokes
+    // filter the window list (onSidebarSearchChanged:), they must
+    // never reach Ghostty — and this delegate returning NO for
+    // every change is what broke typing in it entirely.
+    if (textField == _sidebarSearchField) return YES;
+    if (![self tx_engineAcceptsInput]) {
+        [self tx_showInputDroppedFeedback];
+        return NO;
+    }
     if (string.length == 0 && range.length == 1) {
         // Delete with text in the field (only reachable if the field
         // ever holds text; it is normally empty, so the deleteBackward
@@ -2518,20 +3495,16 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // lone newline is the software keyboard's Return: it must travel
     // the key path (Ghostty's Enter), not the text path — a text-path
     // newline inside bracketed paste becomes a literal insertion
-    // instead of accepting the line. Both latches release on use.
+    // instead of accepting the line. The latches release on use.
     if ([string isEqualToString:@"\n"]) {
-        [_output sendKey:GHOSTTY_KEY_ENTER mods:[self latchedMods]];
-        [self releaseAlt];
-        [self releaseCtrl];
+        [self tx_sendEnter];
         return NO;
     }
     if (_ctrlLatched) {
-        // Ctrl plus a letter: send the key with the Ctrl modifier,
-        // so Ghostty produces the control byte (Ctrl+A is 0x01).
-        // The characters [ \ ] map to their keys directly; ^ and _
-        // need Shift on their keys, so they fall through to the byte
-        // path below (0x1E / 0x1F are not newlines, so the text path
-        // forwards them exactly).
+        // Ctrl plus a key: send the key with the Ctrl modifier, so
+        // Ghostty produces the control byte (Ctrl+A is 0x01).
+        // Letters, [ \ ], digits, space and @ all map to keys
+        // directly (Ctrl+Space and Ctrl+@ are both NUL, 0x00).
         unichar c = [string characterAtIndex:0];
         ghostty_input_key_e key = GHOSTTY_KEY_UNIDENTIFIED;
         if (c >= 'a' && c <= 'z') key = (ghostty_input_key_e)(GHOSTTY_KEY_A + (c - 'a'));
@@ -2539,36 +3512,49 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         else if (c == '[') key = GHOSTTY_KEY_BRACKET_LEFT;
         else if (c == '\\') key = GHOSTTY_KEY_BACKSLASH;
         else if (c == ']') key = GHOSTTY_KEY_BRACKET_RIGHT;
+        else if (c >= '0' && c <= '9') key = (ghostty_input_key_e)(GHOSTTY_KEY_DIGIT_0 + (c - '0'));
+        else if (c == ' ') key = GHOSTTY_KEY_SPACE;
+        else if (c == '@') key = GHOSTTY_KEY_SPACE;
         if (key != GHOSTTY_KEY_UNIDENTIFIED) {
-            [_output sendKey:key mods:GHOSTTY_MODS_CTRL | (_altLatched ? GHOSTTY_MODS_ALT : 0)];
+            ghostty_input_mods_e mods = GHOSTTY_MODS_CTRL;
+            if (_altLatched) mods |= GHOSTTY_MODS_ALT;
+            if (_shiftLatched) mods |= GHOSTTY_MODS_SHIFT;
+            [_output sendKey:key mods:mods];
             [self releaseAlt];
             [self releaseCtrl];
+            [self releaseShift];
             return NO;
         }
-        // No key mapping (a digit, a space, ^, _): Alt prefixes ESC
-        // first, then the control byte — or the character as-is when
-        // it has no control byte.
-        if (_altLatched) [_output sendText:@"\x1B"];
+        // No key mapping (^ and _): send the control byte as raw
+        // bytes straight to the engine — one write, with the Alt
+        // ESC prefix in the same write when Alt is latched. Never
+        // through Ghostty's text path: with bracketed paste on,
+        // the ESC and the byte would each be wrapped separately.
         uint8_t control = [self controlByteForCharacter:c];
         if (control) {
-            NSString *byte = [[NSString alloc] initWithBytes:&control length:1 encoding:NSUTF8StringEncoding];
-            if (byte) [_output sendText:byte];
-        } else {
-            [_output sendText:string];
+            NSMutableData *bytes = [NSMutableData data];
+            if (_altLatched) {
+                uint8_t esc = 0x1B;
+                [bytes appendBytes:&esc length:1];
+            }
+            [bytes appendBytes:&control length:1];
+            [_engine sendConsoleInput:bytes];
         }
+        // Anything else has no control byte: drop it (the user
+        // held Ctrl, so the literal character was never asked for)
+        // instead of typing it as-is.
         [self releaseAlt];
         [self releaseCtrl];
+        [self releaseShift];
         return NO;
     }
-    // No Ctrl: typed text on the key path (sendTypedText:), not
-    // the text path. The text path is a paste: Ghostty wraps it in
-    // bracketed paste, so each letter lands as pasted text instead
-    // of a keystroke. Alt rides as a modifier on the key event —
-    // Ghostty's encoder emits ESC plus the character — instead of
-    // a separate ESC sent as text.
-    [_output sendTypedText:string
-                      mods:(_altLatched ? GHOSTTY_MODS_ALT : GHOSTTY_MODS_NONE)];
-    [self releaseAlt];
+    // No Ctrl: typed text on the key path (tx_sendTypedText: splits
+    // newlines and sends per character), not the text path. The text
+    // path is a paste: Ghostty wraps it in bracketed paste, so each
+    // letter lands as pasted text instead of a keystroke. Alt rides
+    // as a modifier on the key event — Ghostty's encoder emits ESC
+    // plus the character — instead of a separate ESC sent as text.
+    [self tx_sendTypedText:string];
     return NO;
 }
 
@@ -2584,6 +3570,98 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (c == '^') return 0x1E;
     if (c == '_') return 0x1F;
     return 0;
+}
+
+#pragma mark - Hardware keyboard
+
+// Hardware-keyboard commands (arrows, Esc, Tab, F1-F12,
+// Ctrl+letters), built once. They are consulted from the responder
+// chain above the hidden input field, so a hardware key reaches the
+// guest instead of the field. Plain letters are deliberately not
+// commands: they type through the field's delegate as usual.
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    if (_hardwareKeyCommands) return _hardwareKeyCommands;
+    NSMutableArray<UIKeyCommand *> *commands = [NSMutableArray array];
+    NSArray<NSNumber *> *arrowFlags = @[@0, @(UIKeyModifierControl), @(UIKeyModifierAlternate),
+        @(UIKeyModifierShift), @(UIKeyModifierControl | UIKeyModifierShift),
+        @(UIKeyModifierControl | UIKeyModifierAlternate)];
+    for (NSString *input in @[UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputLeftArrow, UIKeyInputRightArrow]) {
+        for (NSNumber *flags in arrowFlags) {
+            [commands addObject:[UIKeyCommand keyCommandWithInput:input
+                                                    modifierFlags:[flags integerValue]
+                                                           action:@selector(tx_hardwareKeyCommand:)]];
+        }
+    }
+    [commands addObject:[UIKeyCommand keyCommandWithInput:UIKeyInputEscape
+                                             modifierFlags:0
+                                                    action:@selector(tx_hardwareKeyCommand:)]];
+    // There is no UIKeyInputTab constant: Tab is the "\t" character.
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"\t"
+                                             modifierFlags:0
+                                                    action:@selector(tx_hardwareKeyCommand:)]];
+    for (NSString *input in @[UIKeyInputF1, UIKeyInputF2, UIKeyInputF3, UIKeyInputF4, UIKeyInputF5, UIKeyInputF6,
+                              UIKeyInputF7, UIKeyInputF8, UIKeyInputF9, UIKeyInputF10, UIKeyInputF11, UIKeyInputF12]) {
+        [commands addObject:[UIKeyCommand keyCommandWithInput:input
+                                                 modifierFlags:0
+                                                        action:@selector(tx_hardwareKeyCommand:)]];
+    }
+    for (unichar c = 'a'; c <= 'z'; c++) {
+        NSString *lower = [NSString stringWithFormat:@"%C", c];
+        NSString *upper = [NSString stringWithFormat:@"%C", (unichar)(c - 'a' + 'A')];
+        [commands addObject:[UIKeyCommand keyCommandWithInput:lower
+                                                 modifierFlags:UIKeyModifierControl
+                                                        action:@selector(tx_hardwareKeyCommand:)]];
+        [commands addObject:[UIKeyCommand keyCommandWithInput:upper
+                                                 modifierFlags:(UIKeyModifierControl | UIKeyModifierShift)
+                                                        action:@selector(tx_hardwareKeyCommand:)]];
+    }
+    _hardwareKeyCommands = [commands copy];
+    return _hardwareKeyCommands;
+}
+
+// One handler for every hardware-key command: the input string
+// names the key, the command's modifier flags are the hardware
+// modifiers, and the latched key-row modifiers ride along. Plain
+// Return is not a command: the hidden field's textFieldShouldReturn:
+// already sends it (deduped with the "\n" branch).
+- (void)tx_hardwareKeyCommand:(UIKeyCommand *)command {
+    NSString *input = command.input;
+    ghostty_input_key_e key = GHOSTTY_KEY_UNIDENTIFIED;
+    if ([input isEqualToString:UIKeyInputUpArrow]) key = GHOSTTY_KEY_ARROW_UP;
+    else if ([input isEqualToString:UIKeyInputDownArrow]) key = GHOSTTY_KEY_ARROW_DOWN;
+    else if ([input isEqualToString:UIKeyInputLeftArrow]) key = GHOSTTY_KEY_ARROW_LEFT;
+    else if ([input isEqualToString:UIKeyInputRightArrow]) key = GHOSTTY_KEY_ARROW_RIGHT;
+    else if ([input isEqualToString:UIKeyInputEscape]) key = GHOSTTY_KEY_ESCAPE;
+    else if ([input isEqualToString:@"\t"]) key = GHOSTTY_KEY_TAB;
+    else if (input.length == 1) {
+        unichar c = [input characterAtIndex:0];
+        if (c >= 'a' && c <= 'z') key = (ghostty_input_key_e)(GHOSTTY_KEY_A + (c - 'a'));
+        else if (c >= 'A' && c <= 'Z') key = (ghostty_input_key_e)(GHOSTTY_KEY_A + (c - 'A'));
+    } else if ([input hasPrefix:@"F"]) {
+        NSInteger n = [[input substringFromIndex:1] integerValue];
+        if (n >= 1 && n <= 12) key = (ghostty_input_key_e)(GHOSTTY_KEY_F1 + (n - 1));
+    }
+    if (key == GHOSTTY_KEY_UNIDENTIFIED) return;
+    ghostty_input_mods_e mods = [self latchedMods];
+    UIKeyModifierFlags flags = command.modifierFlags;
+    if (flags & UIKeyModifierControl) mods |= GHOSTTY_MODS_CTRL;
+    if (flags & UIKeyModifierAlternate) mods |= GHOSTTY_MODS_ALT;
+    if (flags & UIKeyModifierShift) mods |= GHOSTTY_MODS_SHIFT;
+    [self tx_sendGhosttyKey:key mods:mods withFeedback:YES];
+}
+
+// Esc on a hardware keyboard also arrives as a press: catch it
+// here (UIKeyCommand covers it too, but a press that the command
+// system does not deliver still has to reach the guest). Any other
+// press goes to super, so the field and the system keep theirs.
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    for (UIPress *press in presses) {
+        if (press.key && press.key.keyCode == UIKeyboardHIDUsageKeyboardEscape) {
+            [self sendGhosttyKey:GHOSTTY_KEY_ESCAPE];
+            return;
+        }
+    }
+    [super pressesBegan:presses withEvent:event];
 }
 
 #pragma mark - Keyboard
@@ -2625,6 +3703,8 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // is still holding it.
     TXLogEngine(@"TerminalViewController dealloc");
     [_repeatTimer invalidate];
+    [_selectionAutoscrollTimer invalidate];
+    _selectionAutoscrollTimer = nil;
 }
 
 @end

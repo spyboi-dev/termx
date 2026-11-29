@@ -6,18 +6,51 @@
 #import "TXBackgroundKeepAlive.h"
 #import "TXLocalhostProxy.h"
 #import "TXLog.h"
+#import "TXLogViewController.h"
 #import "TXOnDevicePairing.h"
 #import "TXStikJITCoordinator.h"
 #import "TXTheme.h"
+#import <CoreLocation/CoreLocation.h>
+
+// The proxy cannot tell "never set" from "explicitly emptied":
+// a saved empty array reads back as the 7 defaults. Until the
+// proxy learns the difference, an emptied list is remembered here
+// and every reader in this file treats it as empty instead of
+// showing the defaults again. Adding a port clears the flag.
+static NSString *const kTXLocalhostPortsClearedDefaultsKey = @"termx.localhostPortsCleared";
+
+static NSArray<NSNumber *> *TXEffectiveConfiguredPorts(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kTXLocalhostPortsClearedDefaultsKey]) {
+        return @[];
+    }
+    return [TXLocalhostProxy configuredPorts];
+}
+
+static void TXSetEffectiveConfiguredPorts(NSArray<NSNumber *> *ports) {
+    [[NSUserDefaults standardUserDefaults] setBool:(ports.count == 0)
+                                            forKey:kTXLocalhostPortsClearedDefaultsKey];
+    [TXLocalhostProxy setConfiguredPorts:ports];
+}
 
 @interface TXAboutViewController () <UIDocumentPickerDelegate>
 // The ports list inside the Localhost card, rebuilt when the user
 // adds or removes a port. The add field stays fixed below it.
 @property (nonatomic, strong) UIStackView *localhostPortsStack;
 @property (nonatomic, strong) UITextField *localhostPortField;
+// Inline error under the Localhost add row ("Port must be
+// 1–65535", "Port already added"); hidden until an add fails.
+@property (nonatomic, strong) UILabel *localhostPortErrorLabel;
 // The background keep-alive switch, synced on every appearance so
 // it shows off when the location authorization denied it.
 @property (nonatomic, strong) UISwitch *backgroundSwitch;
+// Status under the background switch: "Needs Location Always"
+// when the switch is on but keep-alive cannot run.
+@property (nonatomic, strong) UILabel *backgroundStatusLabel;
+// The Installed / This-build-installs values of the System image
+// card, refreshed on every appearance (viewDidLoad computes them
+// once and an install/update in between would otherwise go stale).
+@property (nonatomic, strong) UILabel *installedImageValueLabel;
+@property (nonatomic, strong) UILabel *wantedImageValueLabel;
 // JIT method picker: one checkmark label per method row, indexed
 // by TXStikJITMethod, plus the per-method sections shown only
 // when that method is selected.
@@ -45,6 +78,10 @@
 // The loopback check runs once per appearance, not on every card
 // refresh (its completion re-enters syncJITCard).
 @property (nonatomic, assign) BOOL jitLoopbackCheckedThisAppearance;
+// The probe is only triggered from viewWillAppear: syncJITCard
+// also runs during viewDidLoad (while jitCard is built), and a
+// probe there would fire a second check per appearance.
+@property (nonatomic, assign) BOOL jitLoopbackProbeAllowed;
 // Refreshes the Localhost card's port list while the view is on
 // screen, so auto-detected ports appear and leave as guest
 // services start and stop.
@@ -55,10 +92,14 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self refreshImageCard];
     [self refreshLocalhostPorts];
     self.backgroundSwitch.on = [[TXBackgroundKeepAlive shared] isEnabled];
+    [self syncBackgroundStatus];
+    [self registerPairingCallbacks];
     [[TXStikJITCoordinator shared] applyLiveContainerDefaultIfNeeded];
     self.jitLoopbackCheckedThisAppearance = NO;
+    self.jitLoopbackProbeAllowed = YES;
     [self syncJITCard];
     __weak TXAboutViewController *weakSelf = self;
     self.localhostRefreshTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
@@ -66,6 +107,52 @@
                                                                    block:^(NSTimer *timer) {
         [weakSelf refreshLocalhostPorts];
     }];
+}
+
+// The pairing callbacks belong to whichever controller set them
+// last, so they are (re)registered on every appearance — not only
+// when Pair is tapped — or the JIT detail screen's callbacks
+// would keep swallowing this screen's PIN and completion.
+- (void)registerPairingCallbacks {
+    __weak TXAboutViewController *weakSelf = self;
+    TXOnDevicePairing *pairing = [TXOnDevicePairing shared];
+    pairing.onPIN = ^(NSString *pin) {
+        (void)pin;
+        TXAboutViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf syncJITCard];
+    };
+    pairing.completion = ^(BOOL success, NSString *deviceName, NSString *message) {
+        TXAboutViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        // syncJITCard rewrites the status label from the
+        // coordinator's last status; keep the pairing result
+        // visible instead.
+        [strongSelf syncJITCard];
+        if (success) {
+            strongSelf.jitPrepareStatusLabel.text =
+                [NSString stringWithFormat:@"Paired with %@.", deviceName ?: @"this iPhone"];
+        } else if (message) {
+            strongSelf.jitPrepareStatusLabel.text = message;
+        }
+    };
+}
+
+// The switch shows the saved preference; whether keep-alive is
+// actually running is a separate fact. When it is on but the
+// session is not keeping the app alive because Location is not
+// Always, say so — except when the guest is simply not running,
+// where no session is expected at all.
+- (void)syncBackgroundStatus {
+    TXBackgroundKeepAlive *keepAlive = [TXBackgroundKeepAlive shared];
+    NSString *status = nil;
+    if ([keepAlive isEnabled] && ![keepAlive isKeepingAlive]) {
+        if ([CLLocationManager authorizationStatus] != kCLAuthorizationStatusAuthorizedAlways) {
+            status = @"Needs Location Always";
+        }
+    }
+    self.backgroundStatusLabel.text = status ?: @"";
+    self.backgroundStatusLabel.hidden = (status == nil);
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -79,8 +166,6 @@
     self.title = @"About";
     self.view.backgroundColor = TXThemeBackgroundColor();
 
-    KernEngine *engine = [KernEngine shared];
-
     // App version from Info.plist; the build commit from the marker
     // build.sh bakes in. The commit is the real identity of a dev
     // build — the version number only changes per release.
@@ -88,23 +173,6 @@
     NSString *version = info[@"CFBundleShortVersionString"] ?: @"?";
     NSString *build = info[@"CFBundleVersion"] ?: @"?";
     NSString *commit = [KernEngine appBuildCommit];
-
-    // System image: the installed release when it is this build's,
-    // "older release" when it is a valid older one (its tag is not
-    // known — only the current release's hash is pinned — so no tag
-    // can be named here), and "not installed" when there is no image
-    // at all. The release this build installs is always named, so
-    // the user can see whether an update is waiting.
-    NSString *installedRelease = engine.installedImageRelease;
-    NSString *installedText;
-    if (installedRelease) {
-        installedText = installedRelease;
-    } else if ([engine guestInstalled]) {
-        installedText = @"Older release — newer release available";
-    } else {
-        installedText = @"Not installed";
-    }
-    NSString *wantedRelease = [GuestInstall rootfsReleaseTag];
 
     // Runtime: the API version the app was built against, the
     // upstream Kernarium commit the framework was built from, and
@@ -132,10 +200,10 @@
         @[@"Version", [NSString stringWithFormat:@"%@ (%@)", version, build]],
         @[@"Build", commit],
     ]];
-    UIView *imageCard = [self cardWithTitle:@"System image" rows:@[
-        @[@"Installed", installedText],
-        @[@"This build installs", wantedRelease],
-    ]];
+    // The Installed row is refreshed on every appearance (see
+    // refreshImageCard): an install or update between appearances
+    // would otherwise leave the viewDidLoad value on screen.
+    UIView *imageCard = [self imageCard];
     UIView *runtimeCard = [self cardWithTitle:@"Runtime" rows:@[
         @[@"Kernarium runtime", [NSString stringWithFormat:@"API %u", [KernEngine runtimeAPIVersion]]],
         @[@"Upstream commit", [KernEngine runtimeUpstreamCommit]],
@@ -262,6 +330,82 @@
     return row;
 }
 
+// System image card, built like cardWithTitle but keeping the
+// value labels so refreshImageCard can rewrite them on every
+// appearance instead of freezing the viewDidLoad values.
+- (UIView *)imageCard {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = TXThemeCardBackground();
+    card.layer.cornerRadius = TXThemeCornerRadiusCard;
+    card.layer.masksToBounds = YES;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    titleLabel.textColor = TXThemeAccentColor();
+    titleLabel.text = [@"System image" uppercaseString];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *rowsStack = [[UIStackView alloc] init];
+    rowsStack.axis = UILayoutConstraintAxisVertical;
+    rowsStack.spacing = 0;
+    rowsStack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSArray<NSString *> *keys = @[@"Installed", @"This build installs"];
+    UIView *previousRow = nil;
+    for (NSInteger i = 0; i < 2; i++) {
+        UIView *rowView = [self rowWithKey:keys[i] value:@""];
+        UIStackView *rowStack = (UIStackView *)rowView;
+        UILabel *valueLabel = (UILabel *)rowStack.arrangedSubviews[1];
+        if (i == 0) self.installedImageValueLabel = valueLabel;
+        else self.wantedImageValueLabel = valueLabel;
+        [rowsStack addArrangedSubview:rowView];
+        if (previousRow) {
+            UIView *sep = [[UIView alloc] init];
+            sep.backgroundColor = TXThemeSeparatorColor();
+            sep.translatesAutoresizingMaskIntoConstraints = NO;
+            [rowsStack addArrangedSubview:sep];
+            [sep.heightAnchor constraintEqualToConstant:1].active = YES;
+        }
+        previousRow = rowView;
+    }
+
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, rowsStack]];
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 12;
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:cardStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:18],
+        [cardStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [cardStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-18],
+    ]];
+    [self refreshImageCard];
+    return card;
+}
+
+// System image: the installed release when it is this build's,
+// "older release" when it is a valid older one (its tag is not
+// known — only the current release's hash is pinned — so no tag
+// can be named here), and "not installed" when there is no image
+// at all. The release this build installs is always named, so
+// the user can see whether an update is waiting.
+- (void)refreshImageCard {
+    KernEngine *engine = [KernEngine shared];
+    NSString *installedRelease = engine.installedImageRelease;
+    NSString *installedText;
+    if (installedRelease) {
+        installedText = installedRelease;
+    } else if ([engine guestInstalled]) {
+        installedText = @"Older release — newer release available";
+    } else {
+        installedText = @"Not installed";
+    }
+    self.installedImageValueLabel.text = installedText;
+    self.wantedImageValueLabel.text = [GuestInstall rootfsReleaseTag];
+}
+
 // Localhost card: the guest's 127.0.0.1 services, reachable from
 // the iPhone at the same address while the guest is running. The
 // port list is the proxy's configured ports (TXLocalhostProxy);
@@ -323,8 +467,16 @@
     addRow.alignment = UIStackViewAlignmentCenter;
     addRow.translatesAutoresizingMaskIntoConstraints = NO;
 
+    UILabel *errorLabel = [[UILabel alloc] init];
+    errorLabel.font = [UIFont systemFontOfSize:13];
+    errorLabel.textColor = [UIColor systemRedColor];
+    errorLabel.numberOfLines = 0;
+    errorLabel.hidden = YES;
+    errorLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.localhostPortErrorLabel = errorLabel;
+
     UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        titleLabel, detailLabel, self.localhostPortsStack, addRow]];
+        titleLabel, detailLabel, self.localhostPortsStack, addRow, errorLabel]];
     cardStack.axis = UILayoutConstraintAxisVertical;
     cardStack.spacing = 12;
     cardStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -343,7 +495,7 @@
         [self.localhostPortsStack removeArrangedSubview:view];
         [view removeFromSuperview];
     }
-    NSArray<NSNumber *> *ports = [TXLocalhostProxy configuredPorts];
+    NSArray<NSNumber *> *ports = TXEffectiveConfiguredPorts();
     // Auto-detected ports the guest is listening on right now,
     // excluding the configured ones (those already have a row).
     // These are read-only: they appear when a guest service starts
@@ -416,24 +568,37 @@
 
 - (void)localhostAddPort {
     NSInteger port = [self.localhostPortField.text integerValue];
-    self.localhostPortField.text = @"";
-    [self.localhostPortField resignFirstResponder];
-    if (port < 1 || port > 65535) return;
-    NSMutableArray<NSNumber *> *ports = [[TXLocalhostProxy configuredPorts] mutableCopy];
-    if (![ports containsObject:@(port)]) {
-        [ports addObject:@(port)];
-        [TXLocalhostProxy setConfiguredPorts:ports];
-        [[KernEngine shared] restartLocalhostProxy];
+    // Invalid input fails on screen, with the field kept open:
+    // the old silent return cleared the field and left the user
+    // guessing why nothing was added.
+    if (port < 1 || port > 65535) {
+        self.localhostPortErrorLabel.text = @"Port must be 1–65535";
+        self.localhostPortErrorLabel.hidden = NO;
+        [self.localhostPortField becomeFirstResponder];
+        return;
     }
+    NSMutableArray<NSNumber *> *ports = [TXEffectiveConfiguredPorts() mutableCopy];
+    if ([ports containsObject:@(port)]) {
+        self.localhostPortErrorLabel.text = @"Port already added";
+        self.localhostPortErrorLabel.hidden = NO;
+        [self.localhostPortField becomeFirstResponder];
+        return;
+    }
+    [ports addObject:@(port)];
+    TXSetEffectiveConfiguredPorts(ports);
+    [[KernEngine shared] restartLocalhostProxy];
+    self.localhostPortErrorLabel.hidden = YES;
     self.localhostPortField.text = @"";
     [self.localhostPortField resignFirstResponder];
     [self refreshLocalhostPorts];
 }
 
 - (void)localhostRemovePort:(UIButton *)sender {
-    NSMutableArray<NSNumber *> *ports = [[TXLocalhostProxy configuredPorts] mutableCopy];
+    NSMutableArray<NSNumber *> *ports = [TXEffectiveConfiguredPorts() mutableCopy];
     [ports removeObject:@(sender.tag)];
-    [TXLocalhostProxy setConfiguredPorts:ports];
+    // Emptying the list sticks: the cleared flag (see the helpers
+    // at the top) keeps the proxy's defaults from coming back.
+    TXSetEffectiveConfiguredPorts(ports);
     [[KernEngine shared] restartLocalhostProxy];
     [self refreshLocalhostPorts];
 }
@@ -471,7 +636,15 @@
     detailLabel.numberOfLines = 0;
     detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[keyLabel, detailLabel]];
+    UILabel *statusLabel = [[UILabel alloc] init];
+    statusLabel.font = [UIFont systemFontOfSize:13];
+    statusLabel.textColor = [UIColor systemOrangeColor];
+    statusLabel.numberOfLines = 0;
+    statusLabel.hidden = YES;
+    statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.backgroundStatusLabel = statusLabel;
+
+    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[keyLabel, detailLabel, statusLabel]];
     labels.axis = UILayoutConstraintAxisVertical;
     labels.spacing = 2;
     labels.translatesAutoresizingMaskIntoConstraints = NO;
@@ -507,6 +680,7 @@
 
 - (void)backgroundSwitchChanged:(UISwitch *)sender {
     [[TXBackgroundKeepAlive shared] setEnabled:sender.isOn];
+    [self syncBackgroundStatus];
 }
 
 // JIT card: a method picker plus one section per method, styled
@@ -887,7 +1061,11 @@
     }
     // Refresh the loopback row once per appearance: the check is
     // off the main thread and updates the labels when it answers.
+    // Only from viewWillAppear (jitLoopbackProbeAllowed): syncJITCard
+    // also runs from viewDidLoad while the card is built, and a
+    // probe there would fire the check twice per appearance.
     if (method == TXStikJITMethodBuiltInStikJIT
+        && self.jitLoopbackProbeAllowed
         && !self.jitLoopbackCheckedThisAppearance
         && !self.jitLoopbackCheckInFlight) {
         self.jitLoopbackCheckedThisAppearance = YES;
@@ -913,27 +1091,9 @@
     (void)sender;
     TXOnDevicePairing *pairing = [TXOnDevicePairing shared];
     if (pairing.active) return;
-    __weak TXAboutViewController *weakSelf = self;
-    pairing.onPIN = ^(NSString *pin) {
-        (void)pin;
-        TXAboutViewController *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf syncJITCard];
-    };
-    pairing.completion = ^(BOOL success, NSString *deviceName, NSString *message) {
-        TXAboutViewController *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        // syncJITCard rewrites the status label from the
-        // coordinator's last status; keep the pairing result
-        // visible instead.
-        [strongSelf syncJITCard];
-        if (success) {
-            strongSelf.jitPrepareStatusLabel.text =
-                [NSString stringWithFormat:@"Paired with %@.", deviceName ?: @"this iPhone"];
-        } else if (message) {
-            strongSelf.jitPrepareStatusLabel.text = message;
-        }
-    };
+    // Callbacks are registered in viewWillAppear (see
+    // registerPairingCallbacks), so the visible controller owns
+    // them even when pairing was started from the other screen.
     [pairing start];
     [self syncJITCard];
 }
@@ -1114,7 +1274,15 @@
     row.alignment = UIStackViewAlignmentCenter;
     row.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, row]];
+    UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    logButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    logButton.titleLabel.font = [UIFont systemFontOfSize:15];
+    [logButton setTitle:@"View log" forState:UIControlStateNormal];
+    [logButton setTitleColor:TXThemeAccentColor() forState:UIControlStateNormal];
+    [logButton addTarget:self action:@selector(logTapped) forControlEvents:UIControlEventTouchUpInside];
+    logButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, row, logButton]];
     cardStack.axis = UILayoutConstraintAxisVertical;
     cardStack.spacing = 12;
     cardStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1126,6 +1294,23 @@
         [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-18],
     ]];
     return card;
+}
+
+- (void)logTapped {
+    TXLogViewController *logVC = [[TXLogViewController alloc] init];
+    if (self.navigationController) {
+        [self.navigationController pushViewController:logVC animated:YES];
+        return;
+    }
+    logVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self action:@selector(logDoneTapped)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)logDoneTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)debugSwitchChanged:(UISwitch *)sender {

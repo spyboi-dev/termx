@@ -13,6 +13,25 @@
 #import "TXLog.h"
 #import "TXStikJITCoordinator.h"
 #import "TXTheme.h"
+#import <CoreLocation/CoreLocation.h>
+
+// NSUserDefaults key for the Haptics toggle. Default YES (see
+// viewDidLoad's registerDefaults); the haptic generators read
+// this key.
+NSString *const kTXHapticsEnabledDefaultsKey = @"TXHapticsEnabled";
+
+// The proxy cannot tell "never set" from "explicitly emptied":
+// a saved empty array reads back as the 7 defaults. The cleared
+// flag (set by About / the Localhost detail when the list is
+// emptied) makes this reader show 0 ports instead.
+static NSString *const kTXLocalhostPortsClearedDefaultsKey = @"termx.localhostPortsCleared";
+
+static NSArray<NSNumber *> *TXEffectiveConfiguredPorts(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kTXLocalhostPortsClearedDefaultsKey]) {
+        return @[];
+    }
+    return [TXLocalhostProxy configuredPorts];
+}
 
 // Sections. Container first, then Terminal, then About — the
 // screenshot's order, with About appended at the bottom.
@@ -24,19 +43,22 @@ typedef NS_ENUM(NSInteger, TXSettingsSection) {
 };
 
 // Container rows, in the screenshot's order (JIT, Data Size,
-// Reset), with the keep-alive toggle and the Localhost row
-// inserted before Reset, so Reset stays last (destructive).
+// Reset), with the keep-alive toggle, the Localhost row and the
+// Haptics toggle inserted before Reset, so Reset stays last
+// (destructive).
 typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     TXSettingsContainerRowJIT = 0,
     TXSettingsContainerRowDataSize,
     TXSettingsContainerRowBackground,
     TXSettingsContainerRowLocalhost,
+    TXSettingsContainerRowHaptics,
     TXSettingsContainerRowReset,
     TXSettingsContainerRowCount,
 };
 
 @interface TXSettingsViewController ()
 @property (nonatomic, strong) UISwitch *backgroundSwitch;
+@property (nonatomic, strong) UISwitch *hapticsSwitch;
 // Light tap for row taps and the background switch; created once
 // and prepared after each use.
 @property (nonatomic, strong) UIImpactFeedbackGenerator *rowHaptic;
@@ -57,6 +79,24 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     self.tableView.backgroundColor = TXThemeBackgroundColor();
     self.rowHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [self.rowHaptic prepare];
+    // Haptics default on; registerDefaults leaves the key
+    // unwritten until the user toggles it.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{kTXHapticsEnabledDefaultsKey: @YES}];
+    // Both switches are created once and reused as the rows'
+    // accessoryView: recreating them in cellForRowAtIndexPath
+    // dropped the toggle state on every table reload.
+    UISwitch *backgroundSwitch = [[UISwitch alloc] init];
+    backgroundSwitch.onTintColor = TXThemeAccentColor();
+    backgroundSwitch.accessibilityLabel = @"Keep running in background";
+    [backgroundSwitch addTarget:self action:@selector(backgroundSwitchChanged:)
+               forControlEvents:UIControlEventValueChanged];
+    self.backgroundSwitch = backgroundSwitch;
+    UISwitch *hapticsSwitch = [[UISwitch alloc] init];
+    hapticsSwitch.onTintColor = TXThemeAccentColor();
+    hapticsSwitch.accessibilityLabel = @"Haptics";
+    [hapticsSwitch addTarget:self action:@selector(hapticsSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    self.hapticsSwitch = hapticsSwitch;
     // A modal Settings needs a way back: Done, top right.
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
@@ -73,9 +113,8 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     // Values change in the details (JIT method, ports, font size),
     // so refresh on every appearance.
     [self.tableView reloadData];
-    if (self.backgroundSwitch) {
-        self.backgroundSwitch.on = [[TXBackgroundKeepAlive shared] isEnabled];
-    }
+    self.backgroundSwitch.on = [[TXBackgroundKeepAlive shared] isEnabled];
+    self.hapticsSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:kTXHapticsEnabledDefaultsKey];
 }
 
 - (void)onDone {
@@ -136,7 +175,7 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
                 cell.textLabel.text = @"JIT";
                 // Swipterm's value: whether JIT is on.
                 cell.detailTextLabel.text = [TXStikJITCoordinator shared].jitEnabledThisLaunch
-                    ? @"Enabled" : @"Not Enabled";
+                    ? @"On" : @"Off";
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 break;
             }
@@ -149,23 +188,37 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
             case TXSettingsContainerRowBackground: {
                 cell.textLabel.text = @"Keep running in background";
                 cell.textLabel.font = [UIFont systemFontOfSize:17];
-                UISwitch *backgroundSwitch = [[UISwitch alloc] init];
-                backgroundSwitch.onTintColor = TXThemeAccentColor();
-                backgroundSwitch.on = [[TXBackgroundKeepAlive shared] isEnabled];
-                backgroundSwitch.accessibilityLabel = @"Keep running in background";
-                [backgroundSwitch addTarget:self action:@selector(backgroundSwitchChanged:)
-                           forControlEvents:UIControlEventValueChanged];
-                cell.accessoryView = backgroundSwitch;
-                self.backgroundSwitch = backgroundSwitch;
+                // The switch is the saved preference; the detail
+                // says when that preference cannot actually run
+                // (Location is not Always, so no session keeps the
+                // app alive). When the guest is simply not running
+                // no session is expected, so nothing is shown.
+                TXBackgroundKeepAlive *keepAlive = [TXBackgroundKeepAlive shared];
+                if ([keepAlive isEnabled] && ![keepAlive isKeepingAlive]
+                    && [CLLocationManager authorizationStatus] != kCLAuthorizationStatusAuthorizedAlways) {
+                    cell.detailTextLabel.text = @"Needs Location Always";
+                }
+                // Created once in viewDidLoad and reused here: a
+                // fresh switch per reload dropped the toggle state.
+                self.backgroundSwitch.on = [keepAlive isEnabled];
+                cell.accessoryView = self.backgroundSwitch;
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 break;
             }
             case TXSettingsContainerRowLocalhost: {
                 cell.textLabel.text = @"Localhost";
-                NSUInteger count = [TXLocalhostProxy configuredPorts].count;
+                NSUInteger count = TXEffectiveConfiguredPorts().count;
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu %@",
                     (unsigned long)count, count == 1 ? @"port" : @"ports"];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
+            case TXSettingsContainerRowHaptics: {
+                cell.textLabel.text = @"Haptics";
+                self.hapticsSwitch.on = [[NSUserDefaults standardUserDefaults]
+                    boolForKey:kTXHapticsEnabledDefaultsKey];
+                cell.accessoryView = self.hapticsSwitch;
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 break;
             }
             case TXSettingsContainerRowReset: {
@@ -236,6 +289,13 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
 - (void)backgroundSwitchChanged:(UISwitch *)sender {
     [self rowHapticTap];
     [[TXBackgroundKeepAlive shared] setEnabled:sender.isOn];
+    // Refresh the "Needs Location Always" detail for the new state.
+    [self.tableView reloadData];
+}
+
+- (void)hapticsSwitchChanged:(UISwitch *)sender {
+    [self rowHapticTap];
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kTXHapticsEnabledDefaultsKey];
 }
 
 #pragma mark - Reset guest data
@@ -260,28 +320,71 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
 - (void)resetGuestData {
     KernEngine *engine = [KernEngine shared];
     // Stop the guest first: erasing the data disk under a running
-    // guest would corrupt it. stopGuest is async, so the erase
-    // waits 2 s for the stop to land.
-    [engine stopGuest];
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        NSString *error = nil;
-        BOOL ok = [[KernEngine shared] eraseDataDiskWithError:&error];
-        NSString *message = ok
-            ? @"Guest data erased. Return to the startup screen to boot a fresh guest."
-            : [NSString stringWithFormat:@"Could not erase the guest data: %@",
-               error ?: @"unknown error"];
-        UIAlertController *done = [UIAlertController alertControllerWithTitle:
-            ok ? @"Guest Data Erased" : @"Reset Failed"
-            message:message preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                 style:UIAlertActionStyleDefault handler:nil]];
-        [strongSelf presentViewController:done animated:YES completion:nil];
-        [strongSelf.tableView reloadData];
-    });
+    // guest would corrupt it. The erase waits until the engine
+    // actually reports Stopped (kTermXStateChanged), with a 15 s
+    // timeout — a fixed delay either erases too early or reports
+    // a failure for a stop that was still in flight.
+    TermXState state = engine.state;
+    if (state == TermXStateRunning || state == TermXStateBooting
+        || state == TermXStateSuspended || state == TermXStateStopping
+        || state == TermXStateDownloading) {
+        [engine stopGuest];
+        __weak typeof(self) weakSelf = self;
+        __block BOOL finished = NO;
+        __block id observer = nil;
+        void (^finish)(BOOL) = ^(BOOL stopped) {
+            if (finished) return;
+            finished = YES;
+            if (observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:observer];
+                observer = nil;
+            }
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (stopped) {
+                [strongSelf eraseDataDiskAndReport];
+            } else {
+                UIAlertController *done = [UIAlertController
+                    alertControllerWithTitle:@"Reset Failed"
+                                     message:@"The guest did not stop in time — the data was not erased. Try again."
+                              preferredStyle:UIAlertControllerStyleAlert];
+                [done addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                         style:UIAlertActionStyleDefault handler:nil]];
+                [strongSelf presentViewController:done animated:YES completion:nil];
+            }
+        };
+        observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:kTermXStateChanged object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            // Stopped after a running guest; Idle after cancelling
+            // a download (stopGuest returns a download to Idle,
+            // not Stopped). Either way the guest is off.
+            TermXState state = [KernEngine shared].state;
+            if (state == TermXStateStopped || state == TermXStateIdle) finish(YES);
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ finish(NO); });
+        return;
+    }
+    [self eraseDataDiskAndReport];
+}
+
+- (void)eraseDataDiskAndReport {
+    NSString *error = nil;
+    BOOL ok = [[KernEngine shared] eraseDataDiskWithError:&error];
+    NSString *message = ok
+        ? @"Guest data erased. Return to the startup screen to boot a fresh guest."
+        : [NSString stringWithFormat:@"Could not erase the guest data: %@",
+           error ?: @"unknown error"];
+    UIAlertController *done = [UIAlertController alertControllerWithTitle:
+        ok ? @"Guest Data Erased" : @"Reset Failed"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [done addAction:[UIAlertAction actionWithTitle:@"OK"
+                                             style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:done animated:YES completion:nil];
+    [self.tableView reloadData];
 }
 
 @end

@@ -42,6 +42,9 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 @property (nonatomic, assign) BOOL crashChoiceShown; // refreshCrashNotice's verdict, read by refreshButtons in the same refresh pass. Derived scratch, not flow state: it is recomputed every refresh, so it stays here.
 @property (nonatomic, strong) MTKView *guestView; // the guest framebuffer; never seen
 @property (nonatomic, strong) UIButton *actionButton; // Install (or Start when the guest is powered off), by state
+// Cancel, visible only while downloading: stops the download and
+// returns to Idle ("Download cancelled — tap Install to resume").
+@property (nonatomic, strong) UIButton *cancelButton;
 // Secondary action, visible only when the guest is stopped and an
 // update is available: boots the installed image as-is, so the user
 // is never forced to update. The update stays available afterwards.
@@ -214,11 +217,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // updating. A hidden arranged subview collapses in the stack,
     // so it takes no space when it is not needed.
     self.actionButton = [self primaryButtonWithTitle:@"Install" action:@selector(actionTapped)];
+    self.cancelButton = [self buttonWithTitle:@"Cancel" action:@selector(cancelDownloadTapped)];
+    self.cancelButton.hidden = YES;
     self.startButton = [self buttonWithTitle:@"Start" action:@selector(startTapped)];
     self.startButton.hidden = YES;
     UIButton *logButton = [self buttonWithTitle:@"Log" action:@selector(logTapped)];
     UIButton *aboutButton = [self buttonWithTitle:@"About" action:@selector(aboutTapped)];
-    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionButton, self.startButton, logButton, aboutButton]];
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionButton, self.cancelButton, self.startButton, logButton, aboutButton]];
     buttons.axis = UILayoutConstraintAxisVertical;
     buttons.spacing = 12;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
@@ -423,10 +428,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 // The primary action (Install / Start / Update / Terminal): teal
 // fill, so it reads as primary at a glance. Log, About and the
-// second Start button stay quiet (see buttonWithTitle).
+// second Start button stay quiet (see buttonWithTitle). The title
+// is black, not white: white on this teal is 2.6:1, black is 8.08:1.
 - (UIButton *)primaryButtonWithTitle:(NSString *)title action:(SEL)action {
     UIButton *button = [self buttonWithTitle:title action:action];
     button.backgroundColor = TXStartupTeal();
+    [button setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
     return button;
 }
 
@@ -583,6 +590,9 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             }
             break;
     }
+    // Cancel is only offered while downloading: stopGuest cancels
+    // the download (resume data is saved) and returns to Idle.
+    self.cancelButton.hidden = (engine.state != TermXStateDownloading);
     // Erase is live only when nothing is running and a data disk
     // actually exists: with no disk there is nothing to erase, and
     // a tap would only ever report failure.
@@ -1079,6 +1089,14 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     terminal.clearScreenOnBoot = clearScreen;
     terminal.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:terminal animated:YES completion:nil];
+}
+
+// Cancel the in-progress download: stopGuest cancels it (the
+// background session saves resume data) and the engine returns to
+// Idle with "Download cancelled — tap Install to resume".
+- (void)cancelDownloadTapped {
+    if ([KernEngine shared].state != TermXStateDownloading) return;
+    [[KernEngine shared] stopGuest];
 }
 
 // Boot the installed image as-is, update or no update. A manual

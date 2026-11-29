@@ -106,6 +106,11 @@
 // viewport). The controller's exit drag only fires here.
 - (BOOL)isScrolledToBottom;
 
+// Jump the viewport to the bottom of the scrollback, so a paste
+// (or new output) lands where it is visible instead of off-screen
+// while the user is scrolled back into history.
+- (void)scrollToBottom;
+
 // Reload the Ghostty config on the live surface, so a color theme
 // picked in Settings applies at once, without relaunching: a fresh
 // config is built from the live config file and pushed with
@@ -117,6 +122,14 @@
 // terminal screen goes away; YES while it is on screen.
 - (void)setFocused:(BOOL)focused;
 
+// The sidebar is open over the terminal: pause the tick link so
+// Ghostty stops rendering full frames underneath it, and resume
+// when the sidebar closes. The controller calls this from
+// setSidebarVisible:. This pauses the display link (and skips the
+// draw in the tick) only; it does not use
+// ghostty_surface_set_occlusion, whose semantics are unverified.
+- (void)setCovered:(BOOL)covered;
+
 // The visible screen's plain text (viewport only, not the
 // scrollback), for the Copy button. Empty when the surface is not
 // ready yet.
@@ -127,6 +140,12 @@
 // selection gesture: a hold-and-drag must extend the selection,
 // not scroll.
 @property (nonatomic, readonly) UIPanGestureRecognizer *scrollPanGestureRecognizer;
+
+// Stop a flick's scroll momentum, e.g. when a pinch or a long
+// press begins: a fling must not keep scrolling underneath the
+// new gesture. The controller calls this from
+// onLongPressTerminal:.
+- (void)stopScrollMomentum;
 
 // Text selection, Ghostty's native mouse selection. The highlight
 // is rendered by Ghostty itself in the Metal layer, so it matches
@@ -156,9 +175,11 @@
 // stays highlighted after the release.
 - (void)endSelectionDrag;
 // Clear the selection with a click, which is how Ghostty clears
-// it (a click ends any selection). The mouse is not captured
-// while a selection exists, so the click reaches nothing in the
-// guest. A no-op when there is no selection.
+// it (a click ends any selection). A no-op when there is no
+// selection, and a no-op while the mouse is captured: the click
+// would reach the guest app, and there is no non-mouse clear in
+// the C API, so the selection simply stays until the guest
+// releases the mouse.
 - (void)clearSelection;
 
 @end

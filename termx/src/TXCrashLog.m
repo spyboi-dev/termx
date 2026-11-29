@@ -227,7 +227,6 @@ void TXCrashLogReopen(void) {
 void TXCrashLogInstall(NSString *logPath) {
     static BOOL installed = NO;
     if (installed) return;
-    installed = YES;
     if (!logPath.length) return;
     NSString *dir = [logPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -248,6 +247,11 @@ void TXCrashLogInstall(NSString *logPath) {
     sigaction(SIGABRT, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
+    // Only now, with the fd open and the handlers installed (item
+    // 9): setting this earlier meant a failed open (or an empty
+    // path) left the crash logger permanently "installed" and
+    // never retried, with no handlers at all.
+    installed = YES;
 }
 
 void TXCrashLogInstallEarly(void) {

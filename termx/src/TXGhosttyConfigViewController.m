@@ -14,6 +14,46 @@ typedef NS_ENUM(NSInteger, TXGhosttyConfigSection) {
     TXGhosttyConfigSectionCount,
 };
 
+// "#rrggbb" to color; malformed input falls back to black.
+static UIColor *TXColorFromHex(const char *hex) {
+    if (!hex || hex[0] != '#' || strlen(hex) != 7) return [UIColor blackColor];
+    unsigned int rgb = 0;
+    if (sscanf(hex + 1, "%06x", &rgb) != 1) return [UIColor blackColor];
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1.0];
+}
+
+// A theme row's preview: a background dot and a foreground dot,
+// plus the checkmark when this theme is selected. The checkmark
+// lives in the accessory view because a set accessoryView hides
+// the table's own checkmark.
+static UIView *TXThemeSwatchView(TXTerminalTheme theme, BOOL selected) {
+    UIView *swatch = [[UIView alloc] initWithFrame:CGRectMake(0, 0, selected ? 64 : 40, 24)];
+    UIView *bgDot = [[UIView alloc] initWithFrame:CGRectMake(0, 5, 14, 14)];
+    bgDot.backgroundColor = TXColorFromHex(theme.background);
+    bgDot.layer.cornerRadius = 7;
+    bgDot.layer.borderWidth = 1;
+    bgDot.layer.borderColor = [[UIColor systemGrayColor] CGColor];
+    [swatch addSubview:bgDot];
+    UIView *fgDot = [[UIView alloc] initWithFrame:CGRectMake(20, 5, 14, 14)];
+    fgDot.backgroundColor = TXColorFromHex(theme.foreground);
+    fgDot.layer.cornerRadius = 7;
+    fgDot.layer.borderWidth = 1;
+    fgDot.layer.borderColor = [[UIColor systemGrayColor] CGColor];
+    [swatch addSubview:fgDot];
+    if (selected) {
+        UILabel *check = [[UILabel alloc] initWithFrame:CGRectMake(40, 0, 24, 24)];
+        check.font = [UIFont systemFontOfSize:17];
+        check.textColor = TXThemeAccentColor();
+        check.text = @"✓";
+        check.textAlignment = NSTextAlignmentRight;
+        [swatch addSubview:check];
+    }
+    return swatch;
+}
+
 @implementation TXGhosttyConfigViewController
 
 - (instancetype)init {
@@ -108,12 +148,11 @@ typedef NS_ENUM(NSInteger, TXGhosttyConfigSection) {
         // Preset themes only, no color picker and no hex field:
         // a tap picks the theme, the checkmark shows the selected
         // one, and the config is rewritten and reloaded on the
-        // live surface at once.
+        // live surface at once. The swatch previews the theme's
+        // background and foreground dots.
         TXTerminalTheme theme = TXTerminalThemes[indexPath.row];
         cell.textLabel.text = [NSString stringWithUTF8String:theme.name];
-        cell.accessoryType = (indexPath.row == TXTerminalThemeSelectedIndex())
-            ? UITableViewCellAccessoryCheckmark
-            : UITableViewCellAccessoryNone;
+        cell.accessoryView = TXThemeSwatchView(theme, indexPath.row == TXTerminalThemeSelectedIndex());
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     }
     return cell;
@@ -125,8 +164,23 @@ typedef NS_ENUM(NSInteger, TXGhosttyConfigSection) {
         [self.terminalOutput setFontSize:TXConfigTermFontSizeDefault];
         [self.tableView reloadData];
     } else if (indexPath.section == TXGhosttyConfigSectionTheme) {
+        NSInteger previousIndex = TXTerminalThemeSelectedIndex();
         TXTerminalThemeSetSelectedIndex(indexPath.row);
-        TXTerminalThemeWriteConfig();
+        // A failed write must not move the checkmark: revert the
+        // selection and say so, instead of showing a theme that
+        // never reached the config file.
+        if (!TXTerminalThemeWriteConfig()) {
+            TXTerminalThemeSetSelectedIndex(previousIndex);
+            [self.tableView reloadData];
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"Could not save the theme"
+                                 message:@"The theme could not be written to the Ghostty config file. The previous theme is still active."
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                      style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
         [self.terminalOutput reloadConfig];
         [self.tableView reloadData];
     }
@@ -135,6 +189,8 @@ typedef NS_ENUM(NSInteger, TXGhosttyConfigSection) {
 - (void)fontSizeStepperChanged:(UIStepper *)sender {
     [self.terminalOutput setFontSize:sender.value];
     [self.tableView reloadData];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+        [NSString stringWithFormat:@"Font size %.0f point", sender.value]);
 }
 
 @end

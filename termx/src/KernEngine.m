@@ -85,7 +85,20 @@ static const uint64_t kDefaultDataDiskGiB = 2;
 @interface KernEngine () {
     const kernarium_runtime_api* _api;
     void* _runtimeHandle; // dlopen handle; held for the process lifetime
-    BOOL _running;
+    // _Atomic: the run thread, the console callback, the lifecycle
+    // queue and the main thread all read/write these; plain BOOLs
+    // raced (see item 3). Atomic loads/stores keep every check and
+    // every write single and ordered without a lock.
+    _Atomic(BOOL) _running;
+    // Boot watchdog (item 1): a GCD timer that fires 120 s after a
+    // boot starts if the login prompt still has not arrived.
+    // Guarded by @synchronized(self).
+    dispatch_source_t _bootWatchdogTimer;
+    // YES while a block is executing on _lifecycleQueue (a quiesce
+    // or a resume): stopGuestForTermination reads it to decide
+    // whether the queue is busy (item 11). _Atomic for the same
+    // reason as _running above.
+    _Atomic(BOOL) _lifecycleBusy;
     // Held for the whole run: the boot struct hands the runtime C strings,
     // and they must stay alive until run() returns. All four are __strong
     // (verified: no weak/assign anywhere) — the paths are built once in
@@ -114,7 +127,9 @@ static const uint64_t kDefaultDataDiskGiB = 2;
     // YES once quiesce_resident has suspended the guest: the
     // foreground must call resume() before the guest can run again.
     // Only set when the settle report says the guest suspended.
-    BOOL _quiesced;
+    // _Atomic: written on the lifecycle queue, read on the run and
+    // main threads (see _running above).
+    _Atomic(BOOL) _quiesced;
     // Timing diagnostic (second-launch crash, 2026-11-22): YES while
     // the launch update check (full image hash, only when the
     // fingerprint cannot answer) is still running; its completion
@@ -155,6 +170,13 @@ static const uint64_t kDefaultDataDiskGiB = 2;
 // chunk for the marker search only. Written and read on the runtime
 // thread, so every access is under @synchronized(self).
 @property (nonatomic, strong) NSMutableData *consoleMarkerTail;
+// Time (reference date) of the most recent console byte, set by
+// ConsoleOutput under @synchronized(self). enterForeground reads it
+// to tell whether resume() got an answer (item 4).
+@property (nonatomic) NSTimeInterval lastConsoleByteTime;
+- (void)startBootWatchdog;
+- (void)cancelBootWatchdog;
+- (NSString *)tx_lastRuntimeStderrLine;
 @end
 
 // A/B revert (2026-11-22): the console ring buffer was compiled OUT
@@ -205,6 +227,7 @@ static void ConsoleOutput(void* context, const void* buffer, size_t length) {
     @synchronized (engine) {
         if (!engine.consoleBuffer) engine.consoleBuffer = [NSMutableData data];
         [engine.consoleBuffer appendData:data];
+        engine.lastConsoleByteTime = [NSDate timeIntervalSinceReferenceDate];
         if (engine.consoleBuffer.length > TXConfigConsoleBufferMaxBytes) {
             [engine.consoleBuffer replaceBytesInRange:NSMakeRange(0, engine.consoleBuffer.length - TXConfigConsoleBufferMaxBytes)
                                             withBytes:NULL length:0];
@@ -269,11 +292,65 @@ static void ConsoleOutput(void* context, const void* buffer, size_t length) {
             engine.bootPhase = TXBootPhaseReady;
             engine.state = TermXStateRunning;
             engine.statusText = @"Debian shell — logged in as termx";
+            [engine cancelBootWatchdog];
         }
+    } else if (engine.state == TermXStateSuspended) {
+        // A console byte while Suspended means the guest is alive
+        // after all — resume() answered, just after the foreground
+        // wait gave up (see enterForeground, item 4). Promote back
+        // to Running instead of leaving a live guest labelled
+        // suspended until the next foreground.
+        engine.bootPhase = TXBootPhaseReady;
+        engine.state = TermXStateRunning;
+        engine.statusText = @"Debian shell — logged in as termx";
     }
 }
 
 @implementation KernEngine
+
+// Explicit synthesis: the synchronized accessors below implement
+// both sides of bootPhase/failedStep, so no ivar would be
+// synthesized for them without this (item 3).
+@synthesize state = _state;
+@synthesize statusText = _statusText;
+@synthesize bootPhase = _bootPhase;
+@synthesize failedStep = _failedStep;
+@synthesize lastConsoleByteTime = _lastConsoleByteTime;
+
+// State mutation is serialised on @synchronized(self) (item 3):
+// the console callback, the run thread, the lifecycle queue and
+// the main thread all move bootPhase/failedStep/state/statusText.
+// The getters/setters below are the single funnel for those four;
+// setState:/setStatusText: take the lock only for the mutation
+// itself and do the sampler/proxy/notification/delegate side
+// effects outside it, so a delegate can never deadlock on the lock.
+- (TXBootPhase)bootPhase {
+    @synchronized (self) { return _bootPhase; }
+}
+
+- (void)setBootPhase:(TXBootPhase)phase {
+    @synchronized (self) { _bootPhase = phase; }
+}
+
+- (NSInteger)failedStep {
+    @synchronized (self) { return _failedStep; }
+}
+
+- (void)setFailedStep:(NSInteger)step {
+    @synchronized (self) { _failedStep = step; }
+}
+
+- (TermXState)state {
+    @synchronized (self) { return _state; }
+}
+
+- (NSString *)statusText {
+    @synchronized (self) { return _statusText; }
+}
+
+- (NSTimeInterval)lastConsoleByteTime {
+    @synchronized (self) { return _lastConsoleByteTime; }
+}
 
 + (instancetype)shared {
     static KernEngine* s;
@@ -465,6 +542,20 @@ static void ConsoleOutput(void* context, const void* buffer, size_t length) {
             NSString* endWord = nil, *messageText = nil;
             if (!knownLayout) {
                 TXLogDebug(@"Session record (unrecognized layout, whole file):\n%@", [record stringByTrimmingCharactersInSet:pad]);
+                // Fallback scan (item 5): an unrecognised layout
+                // must not blind the crash gate. Scan the whole
+                // record text for the end/message lines regardless
+                // of layout, so a record carrying "end guest-panic"
+                // or "end kernel-abort" still counts as crashed.
+                for (NSString* line in [record componentsSeparatedByString:@"\n"]) {
+                    NSString* trimmed = [line stringByTrimmingCharactersInSet:pad];
+                    if ([trimmed hasPrefix:@"end guest-panic"] || [trimmed hasPrefix:@"end kernel-abort"]) {
+                        endWord = [[trimmed substringFromIndex:4] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    } else if ([trimmed hasPrefix:@"message "]) {
+                        messageText = [trimmed substringFromIndex:8];
+                    }
+                }
+                if (endWord.length) TXLogDebug(@"Session record: fallback scan found end word %@ in an unrecognized layout", endWord);
             } else {
                 NSString* memoryText = TXSessionSlice(0, memoryBytes);
                 NSString* stallText = (stallOffset == NSNotFound) ? @"" : TXSessionSlice(stallOffset, 4096);
@@ -752,11 +843,92 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
     if (wasRunning) TXLogDebug(@"SAMPLER stopped");
 }
 
+// Boot watchdog (item 1): a hung boot used to strand the user
+// forever — no login prompt, no failure, no retry. Start the
+// 120 s timer when Booting begins (see bootOnView:); it is
+// cancelled when the login prompt arrives (ConsoleOutput) or
+// run() returns. On expiry the boot is failed with a named
+// reason, request_stop() ends run(), and the failure is an
+// ordinary retryable one, so the startup screen's one-shot retry
+// runs as for any other kernel failure.
+- (void)startBootWatchdog {
+    [self cancelBootWatchdog];
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    if (!timer) return;
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state != TermXStateBooting || !strongSelf->_running) {
+            [strongSelf cancelBootWatchdog];
+            return;
+        }
+        TXBootPhase phaseAtExpiry = strongSelf.bootPhase;
+        strongSelf.failedStep = (phaseAtExpiry == TXBootPhaseServices)
+            ? TXBootStepStartup : TXBootStepKernel;
+        strongSelf.bootPhase = TXBootPhaseFailed;
+        strongSelf.statusText = @"Boot timed out after 120 s with no login prompt — retrying shortly";
+        strongSelf.state = TermXStateFailed;
+        strongSelf.lastFailureRetryable = YES;
+        TXLogEngine(@"Boot watchdog: no login prompt in 120 s (phase %@) — failing the boot so the retry runs",
+                    phaseAtExpiry == TXBootPhaseServices ? @"services" : @"kernel");
+        TXLogFlush();
+        if (strongSelf->_api) strongSelf->_api->request_stop();
+        [strongSelf cancelBootWatchdog];
+    });
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER, (uint64_t)(5 * NSEC_PER_SEC));
+    dispatch_resume(timer);
+    @synchronized (self) { _bootWatchdogTimer = timer; }
+    TXLogDebug(@"Boot watchdog started (120 s)");
+}
+
+- (void)cancelBootWatchdog {
+    dispatch_source_t timer = nil;
+    @synchronized (self) {
+        timer = _bootWatchdogTimer;
+        _bootWatchdogTimer = nil;
+    }
+    if (timer) dispatch_source_cancel(timer);
+}
+
+// Last runtime stderr line (item 12): the runtime prints the exact
+// failing check to stderr, which main() captures into engine.log
+// with a "runtime: " prefix. Read the tail of the log (flushed
+// first) and return that line's text after the prefix, or nil.
+- (NSString *)tx_lastRuntimeStderrLine {
+    TXLogFlush();
+    NSString *path = TXLogEngineLogPath();
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return nil;
+    unsigned long long size = [fh seekToEndOfFile];
+    unsigned long long window = size > 8192 ? 8192 : size;
+    [fh seekToFileOffset:size - window];
+    NSData *tail = [fh readDataToEndOfFile];
+    [fh closeFile];
+    NSString *text = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding];
+    if (!text.length) return nil;
+    NSString *found = nil;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSRange r = [line rangeOfString:@"runtime: "];
+        if (r.location != NSNotFound) found = [line substringFromIndex:NSMaxRange(r)];
+    }
+    found = [found stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return found.length ? found : nil;
+}
+
 - (void)setState:(TermXState)state {
-    if (state == _state) return;
-    TermXState oldState = _state;
-    _state = state;
-    TXLogEngine(@"State: %@ — %@", TXStateName(state), self.statusText ?: @"");
+    TermXState oldState;
+    NSString *statusSnapshot;
+    @synchronized (self) {
+        if (state == _state) return;
+        oldState = _state;
+        _state = state;
+        statusSnapshot = [_statusText copy];
+    }
+    TXLogEngine(@"State: %@ — %@", TXStateName(state), statusSnapshot ?: @"");
     // The sampler slows down once the guest is up instead of
     // stopping: a long session needs a trace, not silence — a
     // jetsam an hour in must still leave recent lines in
@@ -796,12 +968,21 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
 - (void)setStatusText:(NSString*)statusText {
     // The download watcher reports the same step text every 0.25 s;
     // log only when the text actually changes, or the log drowns.
-    BOOL changed = ![_statusText isEqualToString:statusText ?: @""];
-    _statusText = [statusText copy];
-    if (changed) TXLogEngine(@"%@", _statusText);
+    // Mutation under the lock (item 3); logging/notification below
+    // run outside it.
+    BOOL changed;
+    NSString *newText;
+    TermXState currentState;
+    @synchronized (self) {
+        changed = ![_statusText isEqualToString:statusText ?: @""];
+        _statusText = [statusText copy];
+        newText = [_statusText copy];
+        currentState = _state;
+    }
+    if (changed) TXLogEngine(@"%@", newText);
     [[NSNotificationCenter defaultCenter] postNotificationName:kTermXStateChanged object:nil];
     id<KernEngineDelegate> delegate = self.delegate;
-    if (delegate) [delegate termXEngineDidChangeState:self.state status:self.statusText];
+    if (delegate) [delegate termXEngineDidChangeState:currentState status:newText];
 }
 
 - (double)bootProgress {
@@ -810,7 +991,7 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
             return self.progress; // install fraction, 0..1, real
         case TermXStateBooting:
             // Real phase transitions only: run() started, then init.
-            return (_bootPhase == TXBootPhaseServices) ? 0.7 : 0.35;
+            return (self.bootPhase == TXBootPhaseServices) ? 0.7 : 0.35;
         case TermXStateRunning:
         case TermXStateStopping:
         case TermXStateSuspended:
@@ -979,27 +1160,41 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     if (!_api || !_running) return;
     TXLogEngine(@"Terminate: stopping the guest so the session ends clean");
     TXLogFlush();
+    if (_lifecycleBusy) {
+        // A quiesce (or resume) is in flight on _lifecycleQueue
+        // and can block ~20 s: waiting behind it on the same
+        // serial queue would starve this 3 s terminate path
+        // (item 11). Issue request_stop() directly instead — the
+        // runtime serialises lifecycle calls itself — and let the
+        // already-running quiesce settle the disk.
+        TXLogEngine(@"Terminate: lifecycle queue busy (a quiesce/resume is in flight) — request_stop() issued directly; the in-flight quiesce settles the disk");
+        _api->request_stop();
+        TXLogFlush();
+        return;
+    }
+    TXLogEngine(@"Terminate: lifecycle queue idle — stopping via the queue");
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __weak typeof(self) weakSelf = self;
     dispatch_async(_lifecycleQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf) {
-            strongSelf->_api->request_stop();
-            // Poll for run() returning: _running clears on the run
-            // thread when run() returns and the session ends.
-            // Bounded at 3 s so termination is never stalled.
-            NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
-            while (strongSelf->_running && [deadline timeIntervalSinceNow] > 0) {
-                [NSThread sleepForTimeInterval:0.05];
-            }
-            if (!strongSelf->_running) {
-                strongSelf->_quiesced = NO;
-                TXLogEngine(@"Terminate: guest stopped — session ended clean");
-            } else {
-                TXLogEngine(@"Terminate: guest did not stop in 3 s — process dies with the session running");
-            }
-            TXLogFlush();
+        if (!strongSelf) { dispatch_semaphore_signal(done); return; }
+        strongSelf->_lifecycleBusy = YES;
+        strongSelf->_api->request_stop();
+        // Poll for run() returning: _running clears on the run
+        // thread when run() returns and the session ends.
+        // Bounded at 3 s so termination is never stalled.
+        NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (strongSelf->_running && [deadline timeIntervalSinceNow] > 0) {
+            [NSThread sleepForTimeInterval:0.05];
         }
+        if (!strongSelf->_running) {
+            strongSelf->_quiesced = NO;
+            TXLogEngine(@"Terminate: guest stopped — session ended clean");
+        } else {
+            TXLogEngine(@"Terminate: guest did not stop in 3 s — process dies with the session running");
+        }
+        TXLogFlush();
+        strongSelf->_lifecycleBusy = NO;
         dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
@@ -1085,16 +1280,43 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
         // guest quiesces normally instead of being stopped for
         // nothing. The run() return handler keeps an existing Failed
         // state instead of overwriting it with Stopped, so the retry
-        // still sees the failure.
+        // still sees the failure. A background task (item 6, same
+        // end-once pattern as the Running branch below) covers the
+        // stop, so iOS cannot freeze the process before
+        // request_stop() is issued; it ends after the stop is
+        // issued (or the quiesce below finishes).
+        __block UIBackgroundTaskIdentifier bootBgTask = UIBackgroundTaskInvalid;
+        __block BOOL bootBgTaskEnded = NO;
+        void (^endBootBgTask)(void) = ^{
+            if (!bootBgTaskEnded && bootBgTask != UIBackgroundTaskInvalid) {
+                bootBgTaskEnded = YES;
+                [[UIApplication sharedApplication] endBackgroundTask:bootBgTask];
+            }
+        };
+        bootBgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:^{
+            TXLogEngine(@"Background time expired during background-during-boot stop — ending the background task; the stop keeps running");
+            dispatch_async(dispatch_get_main_queue(), endBootBgTask);
+        }];
+        if (bootBgTask == UIBackgroundTaskInvalid) {
+            TXLogEngine(@"Could not begin a background task for the background-during-boot stop — stopping anyway");
+        }
         __weak typeof(self) weakSelf = self;
         dispatch_async(_lifecycleQueue, ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
+            if (!strongSelf) { dispatch_async(dispatch_get_main_queue(), endBootBgTask); return; }
+            strongSelf->_lifecycleBusy = YES;
+            // finish() clears the busy flag and ends the background
+            // task; every exit below runs through it.
+            void (^finish)(void) = ^{
+                strongSelf->_lifecycleBusy = NO;
+                dispatch_async(dispatch_get_main_queue(), endBootBgTask);
+            };
             if (strongSelf.state == TermXStateRunning) {
                 [strongSelf quiesceGuestForBackground];
+                finish();
                 return;
             }
-            if (strongSelf.state != TermXStateBooting || !strongSelf->_running) return;
+            if (strongSelf.state != TermXStateBooting || !strongSelf->_running) { finish(); return; }
             TXLogEngine(@"Background during boot: stopping the partial boot — it retries on the return to the foreground");
             strongSelf.bootPhase = TXBootPhaseFailed;
             strongSelf.failedStep = TXBootStepKernel;
@@ -1102,6 +1324,7 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
             strongSelf.state = TermXStateFailed;
             TXLogFlush();
             if (strongSelf->_api) strongSelf->_api->request_stop();
+            finish();
         });
         return;
     }
@@ -1135,7 +1358,9 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     dispatch_async(_lifecycleQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { dispatch_async(dispatch_get_main_queue(), endBgTask); return; }
+        strongSelf->_lifecycleBusy = YES;
         [strongSelf quiesceGuestForBackground];
+        strongSelf->_lifecycleBusy = NO;
         dispatch_async(dispatch_get_main_queue(), endBgTask);
     });
 }
@@ -1151,17 +1376,41 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     dispatch_async(_lifecycleQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf->_lifecycleBusy = YES;
         if (strongSelf->_quiesced && strongSelf->_api && strongSelf->_running) {
             TXLogEngine(@"Foreground: resuming the quiesced guest");
+            // resume() returns void and says nothing about whether
+            // the guest actually came back (item 4): do not claim
+            // Running at once. Wait briefly (up to ~2 s) for a
+            // console byte after the resume — or for the state to
+            // flip to Running, which ConsoleOutput does on a byte
+            // while Suspended — and only then set Running. If
+            // nothing answers, stay Suspended with _quiesced still
+            // set, so the next foreground retries the resume
+            // instead of stranding a dead guest labelled Running.
+            NSTimeInterval resumeMark = strongSelf.lastConsoleByteTime;
             strongSelf->_api->resume();
-            strongSelf->_quiesced = NO;
-            TXLogEngine(@"Foreground: guest resumed");
-            // The user-facing state follows the guest back to Running:
-            // the quiesce had moved it to Suspended.
-            strongSelf.statusText = @"Debian shell — logged in as termx";
-            strongSelf.state = TermXStateRunning;
+            BOOL answered = NO;
+            NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([deadline timeIntervalSinceNow] > 0) {
+                if (strongSelf.lastConsoleByteTime > resumeMark ||
+                    strongSelf.state == TermXStateRunning) { answered = YES; break; }
+                [NSThread sleepForTimeInterval:0.05];
+            }
+            if (answered) {
+                strongSelf->_quiesced = NO;
+                TXLogEngine(@"Foreground: guest resumed (console answered)");
+                // The user-facing state follows the guest back to Running:
+                // the quiesce had moved it to Suspended.
+                strongSelf.statusText = @"Debian shell — logged in as termx";
+                strongSelf.state = TermXStateRunning;
+            } else {
+                TXLogEngine(@"Foreground: resume did not answer within 2 s — staying Suspended");
+                strongSelf.statusText = @"Resume didn't answer — tap Start";
+            }
             TXLogFlush();
         }
+        strongSelf->_lifecycleBusy = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
             // Release unconditionally (guard only on _api): a boot
             // that failed while backgrounded leaves _running NO, and
@@ -1497,21 +1746,31 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     // The runtime checks only the extension and the bits, but a file
     // with the right name and bits could still be the wrong bytes:
     // confirm the ext4 superblock magic (0xEF53 at offset 1080).
+    // A short or failed magic read is a pre-flight failure, not a
+    // shrug (item 7): an unreadable image cannot be trusted to
+    // boot, and "continuing" used to hand run() a file nobody
+    // could even read.
     int magicFd = open(_rootfsPath.UTF8String, O_RDONLY);
-    if (magicFd >= 0) {
-        unsigned char magic[2] = {0, 0};
-        ssize_t n = pread(magicFd, magic, sizeof(magic), 1080);
-        close(magicFd);
-        if (n == 2) {
-            TXLogEngine(@"Pre-flight: rootfs ext4 magic %02x %02x (want 53 ef)", magic[0], magic[1]);
-            if (magic[0] != 0x53 || magic[1] != 0xEF) {
-                if (error) *error = @"Boot refused: guest image is not an ext4 filesystem";
-                TXLogEngine(@"Pre-flight FAILED: rootfs superblock magic is not ext4");
-                return NO;
-            }
-        } else {
-            TXLogEngine(@"Pre-flight: could not read rootfs superblock magic — continuing");
-        }
+    if (magicFd < 0) {
+        if (error) *error = @"Boot refused: could not read the guest image (superblock magic unreadable)";
+        if (outStep) *outStep = TXBootStepImage;
+        TXLogEngine(@"Pre-flight FAILED: could not open rootfs to read the superblock magic");
+        return NO;
+    }
+    unsigned char magic[2] = {0, 0};
+    ssize_t n = pread(magicFd, magic, sizeof(magic), 1080);
+    close(magicFd);
+    if (n != 2) {
+        if (error) *error = @"Boot refused: could not read the guest image (superblock magic unreadable)";
+        if (outStep) *outStep = TXBootStepImage;
+        TXLogEngine(@"Pre-flight FAILED: could not read rootfs superblock magic (%zd bytes)", n);
+        return NO;
+    }
+    TXLogEngine(@"Pre-flight: rootfs ext4 magic %02x %02x (want 53 ef)", magic[0], magic[1]);
+    if (magic[0] != 0x53 || magic[1] != 0xEF) {
+        if (error) *error = @"Boot refused: guest image is not an ext4 filesystem";
+        TXLogEngine(@"Pre-flight FAILED: rootfs superblock magic is not ext4");
+        return NO;
     }
     struct stat overlaySt;
     if (stat(_dataDiskPath.UTF8String, &overlaySt) != 0 || !S_ISREG(overlaySt.st_mode)) {
@@ -1531,12 +1790,20 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     // it (a retry fails identically). Never auto-erase: the disk
     // holds the user's installed packages and files.
     BOOL diskCorrupt = NO;
+    BOOL diskUnreadable = NO;
     if ((unsigned long long)overlaySt.st_size < 4096) {
         TXLogEngine(@"Pre-flight FAILED: data disk is too small to be a filesystem (%llu bytes)", (unsigned long long)overlaySt.st_size);
         diskCorrupt = YES;
     } else {
         int diskFd = open(_dataDiskPath.UTF8String, O_RDONLY);
-        if (diskFd >= 0) {
+        if (diskFd < 0) {
+            // An unreadable disk head is a pre-flight failure
+            // (item 7), not a "continuing": fail on the Storage
+            // step like a corrupt disk, with the read named.
+            TXLogEngine(@"Pre-flight FAILED: could not open the data disk to read its head");
+            diskCorrupt = YES;
+            diskUnreadable = YES;
+        } else {
             unsigned char head[4096];
             ssize_t n = pread(diskFd, head, sizeof(head), 0);
             close(diskFd);
@@ -1556,12 +1823,16 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
                     }
                 }
             } else {
-                TXLogEngine(@"Pre-flight: could not read the data disk head (%zd bytes) — continuing", n);
+                TXLogEngine(@"Pre-flight FAILED: could not read the data disk head (%zd bytes)", n);
+                diskCorrupt = YES;
+                diskUnreadable = YES;
             }
         }
     }
     if (diskCorrupt) {
-        if (error) *error = @"Boot refused: the data disk is damaged (not a valid ext4 filesystem). Erase the data disk to start fresh — the Debian system image is untouched.";
+        if (error) *error = diskUnreadable
+            ? @"Boot refused: could not read the data disk (superblock head unreadable). Erase the data disk to start fresh — the Debian system image is untouched."
+            : @"Boot refused: the data disk is damaged (not a valid ext4 filesystem). Erase the data disk to start fresh — the Debian system image is untouched.";
         if (outStep) *outStep = TXBootStepStorage;
         if (outRetryable) *outRetryable = NO;
         return NO;
@@ -1625,6 +1896,31 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
 }
 
 - (void)bootOnView:(MTKView*)view {
+    // Already-running guard (item 2): a second run() while the
+    // first is still in flight must not start, and must not change
+    // any state. Defer once by 5 s instead of dropping the start
+    // outright: this is also the fire-time re-check for the startup
+    // screen's 5 s retry (TXStartupViewController.m, which cannot
+    // re-check _running itself) — if the run is still in flight
+    // when the retry fires, the retry waits instead of being lost.
+    // The deferred call re-enters here and re-checks; if the run
+    // is still in flight then, the start is dropped.
+    if (_running) {
+        TXLogEngine(@"bootOnView: boot already in flight — deferring this start by 5 s");
+        __weak typeof(self) weakSelf = self;
+        __weak MTKView *weakView = view;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            MTKView *strongView = weakView;
+            if (!strongSelf || !strongView) return;
+            if (strongSelf->_running) {
+                TXLogEngine(@"bootOnView: deferred start still finds a boot in flight — dropping it; the running boot owns the state now");
+                return;
+            }
+            [strongSelf bootOnView:strongView];
+        });
+        return;
+    }
     // Guest RAM from the device (see TXComputeGuestMemoryMiB): set it
     // before the pre-flight, which validates it, and before the boot
     // struct is built. The value is the same on every boot (physical
@@ -1755,6 +2051,7 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
                 bootWidth, bootHeight, kGuestCPUs, kGuestMemoryMiB,
                 (unsigned long long)(self.storageTotalBytes >> 30));
     _running = YES;
+    [self startBootWatchdog]; // item 1: 120 s, no login prompt = Failed + retry
     // run() blocks until the guest stops, so it owns its own thread.
     // A Linux guest has no boot_completed signal: the console callback
     // flips the state to Running on the login prompt.
@@ -1762,6 +2059,7 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
         int result = self->_api->run(view, &boot);
         free(bootRootfs); free(bootOverlay); free(bootSession);
         self->_running = NO;
+        [self cancelBootWatchdog];
         if (self.state == TermXStateFailed) {
             // Already failed while run() was in flight — a console
             // boot error, or the background-interrupted boot in
@@ -1781,14 +2079,20 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
             self.failedStep = (phaseAtEnd == TXBootPhaseServices)
                 ? TXBootStepStartup : TXBootStepKernel;
             self.state = TermXStateFailed;
-            self.statusText = @"Guest kept restarting — see the console";
+            NSString *lastErr = [self tx_lastRuntimeStderrLine];
+            self.statusText = lastErr.length
+                ? [NSString stringWithFormat:@"Guest kept restarting — see the console — %@", lastErr]
+                : @"Guest kept restarting — see the console";
         } else {
             TXBootPhase phaseAtEnd = self.bootPhase;
             self.bootPhase = TXBootPhaseFailed;
             self.failedStep = (phaseAtEnd == TXBootPhaseServices)
                 ? TXBootStepStartup : TXBootStepKernel;
             self.state = TermXStateFailed;
-            self.statusText = [NSString stringWithFormat:@"Guest run failed (%d)", result];
+            NSString *lastErr = [self tx_lastRuntimeStderrLine];
+            self.statusText = lastErr.length
+                ? [NSString stringWithFormat:@"Guest run failed (%d) — %@", result, lastErr]
+                : [NSString stringWithFormat:@"Guest run failed (%d)", result];
         }
     });
 }

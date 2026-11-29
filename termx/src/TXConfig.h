@@ -66,9 +66,9 @@
 #define TXConfigKeyRowHeightPt 42.0
 
 // Exit pan (swipe down from the terminal back to the startup
-// screen): the drag must start in this strip at the top of the
-// screen, and travel at least this far down, while the scrollback
-// is already at its top.
+// screen): the drag must start in this strip below the safe area
+// at the top of the screen, and travel at least this far down,
+// while the scrollback is already at its bottom.
 #define TXConfigExitPanTopStripPt 44.0
 #define TXConfigExitPanTranslationThresholdPt 80.0
 

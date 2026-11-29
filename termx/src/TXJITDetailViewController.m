@@ -39,29 +39,11 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
     [super viewDidLoad];
     self.tableView.backgroundColor = TXThemeBackgroundColor();
     [[TXStikJITCoordinator shared] applyLiveContainerDefaultIfNeeded];
-    // Pairing callbacks refresh the table (PIN appears, status
-    // changes). The coordinator's pairing object is a singleton,
-    // so these survive across appearances.
-    __weak typeof(self) weakSelf = self;
-    TXOnDevicePairing *pairing = [TXOnDevicePairing shared];
-    pairing.onPIN = ^(NSString *pin) {
-        (void)pin;
-        TXJITDetailViewController *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf.tableView reloadData];
-    };
-    pairing.completion = ^(BOOL success, NSString *deviceName, NSString *message) {
-        TXJITDetailViewController *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.statusText = success
-            ? [NSString stringWithFormat:@"Paired with %@.", deviceName ?: @"this iPhone"]
-            : (message ?: @"Pairing failed.");
-        [strongSelf.tableView reloadData];
-    };
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self registerPairingCallbacks];
     [self.tableView reloadData];
     // One loopback check per appearance, like About.
     TXStikJITCoordinator *coordinator = [TXStikJITCoordinator shared];
@@ -80,6 +62,30 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     self.loopbackCheckedThisAppearance = NO;
+}
+
+// Pairing callbacks refresh the table (PIN appears, status
+// changes). Registered on every appearance, not in viewDidLoad:
+// the callbacks belong to whichever controller set them last, so
+// the visible controller must own them — otherwise About's
+// callbacks would keep swallowing this screen's PIN and result.
+- (void)registerPairingCallbacks {
+    __weak typeof(self) weakSelf = self;
+    TXOnDevicePairing *pairing = [TXOnDevicePairing shared];
+    pairing.onPIN = ^(NSString *pin) {
+        (void)pin;
+        TXJITDetailViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf.tableView reloadData];
+    };
+    pairing.completion = ^(BOOL success, NSString *deviceName, NSString *message) {
+        TXJITDetailViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.statusText = success
+            ? [NSString stringWithFormat:@"Paired with %@.", deviceName ?: @"this iPhone"]
+            : (message ?: @"Pairing failed.");
+        [strongSelf.tableView reloadData];
+    };
 }
 
 #pragma mark - Helpers

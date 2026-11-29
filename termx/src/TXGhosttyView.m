@@ -22,12 +22,16 @@
 - (void)tx_setViewportColumns:(uint16_t)cols rows:(uint16_t)rows widthPx:(uint32_t)w heightPx:(uint32_t)h;
 - (void)tx_completeClipboardRead:(void *)request;
 - (void)tx_ringBell;
+- (void)tx_themeDidChange:(NSNotification *)note;
 - (void)tx_handlePinch:(UIPinchGestureRecognizer *)gesture;
+- (void)tx_restorePinchScrollAnchor;
 - (void)tx_handleScrollPan:(UIPanGestureRecognizer *)pan;
 - (void)tx_startScrollMomentum:(CGFloat)velocityY;
 - (void)tx_stopScrollMomentum;
 - (void)tx_scrollMomentumTick:(CADisplayLink *)link;
 - (void)tx_settleScrollToRow;
+- (CGFloat)tx_cellHeightPx;
+- (void)tx_sendMouseScrollRowsForDeltaPx:(CGFloat)dyPx atPoint:(CGPoint)point;
 @end
 
 // Weak proxy for the display link: a CADisplayLink retains its
@@ -191,6 +195,31 @@ static void TXGhosttyWriteClipboard(
     TXGhosttyMomentumProxy *_scrollMomentumProxy;
     CGFloat _scrollMomentumVelocityY;
     UIPanGestureRecognizer *_scrollPan; // swipe to scroll the scrollback
+    // Mouse-captured scrolling: the sub-row pixel remainder kept
+    // between mouse_scroll calls (Ghostty drops the sub-row
+    // leftover of each call), and the finger point the wheel
+    // events report at.
+    CGFloat _scrollMouseRemainderPx;
+    CGPoint _scrollLastPoint;
+    // The sidebar is open over the terminal: the tick link is
+    // paused and the tick draws nothing until uncovered.
+    BOOL _covered;
+    // Pinch-zoom scroll anchor: the scrollback ratio
+    // (row/max_row) at pinch start, restored after the font
+    // change reflows the grid. _pinchActive is YES from Began
+    // until Ended/Cancelled/Failed, so a resize that lands
+    // mid-pinch does not restore early; _pinchRowsAtBegan /
+    // _pinchColsAtBegan tell the restore whether the reflow has
+    // landed yet, and _pinchEndedAt bounds a deferred restore to
+    // the reflow that follows the pinch (2 s), so a later
+    // unrelated resize never applies a stale anchor.
+    double _pinchScrollAnchorRatio;
+    BOOL _pinchScrollAnchorValid;
+    BOOL _pinchActive;
+    BOOL _pinchDidZoom;
+    uint16_t _pinchRowsAtBegan;
+    uint16_t _pinchColsAtBegan;
+    CFAbsoluteTime _pinchEndedAt;
 }
 
 @synthesize viewportColumns = _viewportColumns;
@@ -199,7 +228,10 @@ static void TXGhosttyWriteClipboard(
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
-    self.backgroundColor = [UIColor blackColor];
+    // The theme's background, not black: a Light theme would
+    // otherwise flash black behind the Metal layer before the
+    // first frame. Updated on theme change (tx_themeDidChange:).
+    self.backgroundColor = TXTerminalThemeBackgroundColor();
     self.opaque = YES;
     // Focused while on screen: the controller clears it when the
     // terminal screen goes away.
@@ -208,6 +240,13 @@ static void TXGhosttyWriteClipboard(
     _lastSizePx = CGSizeZero;
     _pinchLastScale = 1.0;
     _pinchFontSize = TXTermFontSize();
+    // A theme picked in Settings repaints this view's background
+    // with it (reloadConfig posts the notification); removed in
+    // dealloc.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_themeDidChange:)
+                                                 name:TXTerminalThemeDidChangeNotification
+                                               object:nil];
     [self tx_createApp];
     // Pinch to zoom the font, Termux's way: a plain two-finger
     // pinch, 2 pt per 0.9/1.1 threshold crossing. The exit pan is
@@ -221,8 +260,9 @@ static void TXGhosttyWriteClipboard(
     // the pixel through the smooth-scroll API). One finger only,
     // so a two-finger pinch never also scrolls, and the tap to
     // focus the keyboard is untouched (a tap has no movement, so
-    // the pan never begins for it). The exit drag is coordinated
-    // in gestureRecognizerShouldBegin: below.
+    // the pan never begins for it). The exit drag recognises
+    // simultaneously with this pan; the controller's onExitPan:
+    // decides on velocity/direction at Ended.
     UIPanGestureRecognizer *scrollPan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(tx_handleScrollPan:)];
     scrollPan.delegate = self;
@@ -254,8 +294,9 @@ static void TXGhosttyWriteClipboard(
     // reference wrapper writes a config file and loads it, so this
     // does the same, loaded before finalize. The default theme is
     // Black, pure black, not Ghostty's default One Dark (#282C34):
-    // the view's own black is hidden behind the Metal layer
-    // Ghostty renders into, so the view colour alone never shows.
+    // the view's own background (the theme color, set in init) is
+    // hidden behind the Metal layer Ghostty renders into, so the
+    // view colour alone never shows once the first frame lands.
     TXTerminalThemeWriteConfig();
     NSString *configPath = TXTerminalThemeConfigPath();
     ghostty_config_load_file(_config, [configPath UTF8String]);
@@ -380,7 +421,7 @@ static void TXGhosttyWriteClipboard(
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     BOOL inWindow = (self.window != nil);
-    _tickLink.paused = !inWindow;
+    _tickLink.paused = !inWindow || _covered;
     if (_surface) {
         ghostty_surface_set_focus(_surface, inWindow && _focused);
         ghostty_surface_set_occlusion(_surface, inWindow);
@@ -399,6 +440,11 @@ static void TXGhosttyWriteClipboard(
 - (void)tx_tick {
     if (!_app) return;
     ghostty_app_tick(_app);
+    // Covered (sidebar open): the app still ticks so its mailbox
+    // drains, but no frame is drawn — the Metal layer sits behind
+    // the sidebar, so drawing it is wasted GPU. The owed frame
+    // stays owed (_needsFrame is left set) and draws on uncover.
+    if (_covered) return;
     // The app tick only drains the mailbox: it never presents a
     // frame. The host must ask the surface to render, or the grid
     // updates in memory and the view stays black — the blank
@@ -418,6 +464,11 @@ static void TXGhosttyWriteClipboard(
     _viewportRows = rows;
     TXLogEngine(@"Ghostty viewport: %u cols x %u rows (%u x %u px)",
                 (unsigned)cols, (unsigned)rows, (unsigned)w, (unsigned)h);
+    // The grid reflowed: if a pinch ended while its font change
+    // was still in flight, this is the settle signal — restore
+    // the scroll anchor the pinch recorded (the helper no-ops
+    // while a pinch is still active).
+    if (_pinchScrollAnchorValid && !_pinchActive) [self tx_restorePinchScrollAnchor];
 }
 
 - (void)tx_flushPendingOutput {
@@ -455,6 +506,14 @@ static void TXGhosttyWriteClipboard(
 
 - (void)tx_ringBell {
     if (self.onBell) self.onBell();
+}
+
+// A theme was picked in Settings: repaint this view's
+// background with it, so the next first-frame gap (or a resize
+// before Ghostty redraws) shows the theme, not black.
+- (void)tx_themeDidChange:(NSNotification *)note {
+    (void)note;
+    self.backgroundColor = TXTerminalThemeBackgroundColor();
 }
 
 #pragma mark - Public API
@@ -760,11 +819,37 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
 // it stays inside the edges instead of running past them. The size
 // is tracked on this side (the C API cannot report it) and
 // persisted, so a new surface starts at the zoomed size. Clamped
-// to Termux's range.
+// to Termux's range. A pinch stops any flick momentum and records
+// the scrollback anchor at Began, so a zoom does not fight a
+// fling and the scroll position survives the reflow (restored in
+// Ended and on the resize that follows).
 - (void)tx_handlePinch:(UIPinchGestureRecognizer *)gesture {
     if (!_surface) return;
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
+            // A flick must not keep scrolling under the pinch.
+            [self tx_stopScrollMomentum];
+            // Record the scroll anchor before the font moves: the
+            // scrollback ratio, which survives the row count
+            // changing with the font (a row number would not).
+            // Restored in Ended and on the reflow that follows
+            // (tx_setViewportColumns), via
+            // tx_restorePinchScrollAnchor.
+            _pinchActive = YES;
+            _pinchDidZoom = NO;
+            _pinchRowsAtBegan = _viewportRows;
+            _pinchColsAtBegan = _viewportColumns;
+            _pinchEndedAt = 0;
+            _pinchScrollAnchorValid = NO;
+            {
+                ghostty_surface_smooth_scroll_s state;
+                memset(&state, 0, sizeof(state));
+                ghostty_surface_smooth_scroll(_surface, &state);
+                if (state.available && state.max_row > 0) {
+                    _pinchScrollAnchorRatio = (double)state.row / (double)state.max_row;
+                    _pinchScrollAnchorValid = YES;
+                }
+            }
             _pinchLastScale = gesture.scale;
             _pinchFontSize = TXTermFontSize();
             break;
@@ -783,6 +868,7 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
                 if (!ghostty_surface_binding_action(_surface, action, strlen(action))) break;
                 _pinchFontSize = next;
                 TXSetTermFontSize(_pinchFontSize);
+                _pinchDidZoom = YES;
                 _pinchLastScale *= growing ? TXConfigPinchZoomInThreshold : TXConfigPinchZoomOutThreshold;
             }
             break;
@@ -791,10 +877,57 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed:
             _pinchLastScale = 1.0;
+            _pinchActive = NO;
+            _pinchEndedAt = CFAbsoluteTimeGetCurrent();
+            // The font change settles on the reflow: restore the
+            // anchor now if the grid already moved, or leave it
+            // pending for the resize callback (the helper defers
+            // while the grid still matches the pinch start).
+            if (_pinchDidZoom && _pinchScrollAnchorValid) [self tx_restorePinchScrollAnchor];
             break;
         default:
             break;
     }
+}
+
+// Restore the scroll anchor recorded at pinch start, now that
+// the font change has reflowed the grid. row grows toward the
+// bottom (isScrolledToBottom: row >= max_row at the prompt), and
+// positive smooth_scroll_by moves toward the scrollback, so the
+// pixel delta is (currentRow - targetRow) * cellHeight. A
+// no-op (and the anchor is dropped) when there is no scrollback
+// to restore. Defers — leaving the anchor pending for the next
+// resize callback — while the grid still matches the pinch
+// start, i.e. the reflow has not landed yet. A pending anchor
+// older than the reflow window (2 s after the pinch ended) is
+// dropped instead of applied to an unrelated resize.
+- (void)tx_restorePinchScrollAnchor {
+    if (!_pinchScrollAnchorValid || !_surface) return;
+    if (_pinchEndedAt != 0 && CFAbsoluteTimeGetCurrent() - _pinchEndedAt > 2.0) {
+        _pinchScrollAnchorValid = NO;
+        return;
+    }
+    ghostty_surface_smooth_scroll_s state;
+    memset(&state, 0, sizeof(state));
+    ghostty_surface_smooth_scroll(_surface, &state);
+    if (!state.available || state.cell_height == 0 || state.max_row == 0) {
+        _pinchScrollAnchorValid = NO;
+        return;
+    }
+    if (_viewportRows == _pinchRowsAtBegan && _viewportColumns == _pinchColsAtBegan) {
+        // The reflow has not landed yet: keep the anchor pending
+        // for the next resize callback.
+        return;
+    }
+    uint64_t targetRow = (uint64_t)(_pinchScrollAnchorRatio * (double)state.max_row + 0.5);
+    if (targetRow > state.max_row) targetRow = state.max_row;
+    int64_t deltaRows = (int64_t)state.row - (int64_t)targetRow;
+    _pinchScrollAnchorValid = NO;
+    if (deltaRows != 0) {
+        ghostty_surface_smooth_scroll_by(_surface, (double)deltaRows * (double)state.cell_height);
+        _needsFrame = YES;
+    }
+    [self tx_settleScrollToRow];
 }
 
 // Swipe to scroll the scrollback, the reference's touch
@@ -811,34 +944,50 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
 // Typing is untouched: this is a pan on the terminal view, the
 // keyboard is owned by the hidden input field, and the pinch
 // (two fingers) never also scrolls.
+// While a guest app captures the mouse (a full-screen app with
+// mouse reporting on), the scrollback is the app's, not the
+// terminal's: the same pan and flick go to the guest as wheel
+// rows through ghostty_surface_mouse_scroll instead (see
+// tx_sendMouseScrollRowsForDeltaPx), and nothing smooth-scrolls
+// or settles — the smooth-scroll viewport does not move.
 - (void)tx_handleScrollPan:(UIPanGestureRecognizer *)pan {
     if (!_surface) return;
     switch (pan.state) {
         case UIGestureRecognizerStateBegan:
             [self tx_stopScrollMomentum];
             _scrollLastTranslation = CGPointZero;
+            _scrollMouseRemainderPx = 0;
+            _scrollLastPoint = [pan locationInView:self];
             break;
         case UIGestureRecognizerStateChanged: {
             CGPoint translation = [pan translationInView:self];
             CGFloat dy = translation.y - _scrollLastTranslation.y;
             _scrollLastTranslation = translation;
+            _scrollLastPoint = [pan locationInView:self];
             if (dy != 0) {
                 CGFloat scale = [UIScreen mainScreen].scale;
-                ghostty_surface_smooth_scroll_by_tracked(_surface, (double)(dy * scale));
-                _needsFrame = YES;
+                if ([self isMouseCaptured]) {
+                    [self tx_sendMouseScrollRowsForDeltaPx:dy * scale atPoint:_scrollLastPoint];
+                } else {
+                    ghostty_surface_smooth_scroll_by_tracked(_surface, (double)(dy * scale));
+                    _needsFrame = YES;
+                }
             }
             break;
         }
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled: {
             CGPoint velocity = [pan velocityInView:self];
+            _scrollLastPoint = [pan locationInView:self];
             // A flick keeps scrolling with momentum (the
             // reference's TerminalMomentumScroll: 0.92 decay per
             // 1/60 s, stop below 50 pt/s). A slow drag just
-            // settles to the nearest row.
+            // settles to the nearest row — unless the mouse is
+            // captured, where there is no smooth-scroll fraction
+            // to settle and the rows already went to the guest.
             if (fabs(velocity.y) >= 100) {
                 [self tx_startScrollMomentum:velocity.y];
-            } else {
+            } else if (![self isMouseCaptured]) {
                 [self tx_settleScrollToRow];
             }
             break;
@@ -846,6 +995,53 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
         default:
             break;
     }
+}
+
+// The cell height in physical pixels: the smooth-scroll state's,
+// or, when that state is unavailable (a full-screen app with
+// mouse reporting lives on the alternate screen), the viewport
+// height over its row count. 0 when there is no grid yet.
+- (CGFloat)tx_cellHeightPx {
+    if (!_surface) return 0;
+    ghostty_surface_smooth_scroll_s state;
+    memset(&state, 0, sizeof(state));
+    ghostty_surface_smooth_scroll(_surface, &state);
+    if (state.available && state.cell_height > 0) return (CGFloat)state.cell_height;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (_viewportRows > 0) {
+        return (CGFloat)((self.bounds.size.height * scale) / (CGFloat)_viewportRows);
+    }
+    return 0;
+}
+
+// Send a pan or momentum delta to a mouse-capturing guest as
+// wheel rows through ghostty_surface_mouse_scroll
+// (ghostty.h: the (x, y) deltas with a scroll-mods value; 0 is a
+// discrete, non-precision scroll). The pixel delta is accumulated
+// until it makes whole rows — Ghostty drops the sub-row leftover
+// of every mouse_scroll call, so fractional rows would scroll
+// nothing — and the remainder is kept for the next call, so slow
+// drags still move a row at a time. Positive rows are a finger
+// drag down (older content in from the top), the same direction
+// as the smooth-scroll path's positive delta: Ghostty encodes it
+// as scroll-up wheel events to the guest (or cursor keys on the
+// alternate-scroll path when the app does not capture the mouse).
+// The mouse position is the finger's current point, so the guest
+// knows where the wheel is.
+- (void)tx_sendMouseScrollRowsForDeltaPx:(CGFloat)dyPx atPoint:(CGPoint)point {
+    if (!_surface) return;
+    _scrollMouseRemainderPx += dyPx;
+    CGFloat cellHeight = [self tx_cellHeightPx];
+    if (cellHeight <= 0) {
+        _scrollMouseRemainderPx = 0;
+        return;
+    }
+    double rows = (double)(_scrollMouseRemainderPx / cellHeight);
+    long wholeRows = (long)rows; // truncates toward zero; sign kept
+    if (wholeRows == 0) return;
+    _scrollMouseRemainderPx -= (CGFloat)wholeRows * cellHeight;
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, (ghostty_input_mods_e)0);
+    ghostty_surface_mouse_scroll(_surface, 0, (double)wholeRows, (ghostty_input_scroll_mods_t)0);
 }
 
 - (void)tx_startScrollMomentum:(CGFloat)velocityY {
@@ -864,6 +1060,13 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     _scrollMomentumProxy = nil;
 }
 
+// Stop a flick's scroll momentum. The controller calls this from
+// onLongPressTerminal: so a fling does not keep scrolling under
+// a long press (the pinch and the scroll pan stop it themselves).
+- (void)stopScrollMomentum {
+    [self tx_stopScrollMomentum];
+}
+
 // One momentum frame: decay the velocity, move the viewport by
 // what is left. The decay is per 1/60 s of wall time (0.92),
 // scaled by the frame duration so a 120 Hz display does not
@@ -878,13 +1081,19 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     _scrollMomentumVelocityY *= pow(0.92, dt * 60.0);
     if (fabs(_scrollMomentumVelocityY) < 50) {
         [self tx_stopScrollMomentum];
-        [self tx_settleScrollToRow];
+        // Settle only the smooth-scroll path: a captured mouse
+        // has no smooth-scroll fraction to settle.
+        if (![self isMouseCaptured]) [self tx_settleScrollToRow];
         return;
     }
     CGFloat scale = [UIScreen mainScreen].scale;
     CGFloat dyPt = _scrollMomentumVelocityY * dt;
-    ghostty_surface_smooth_scroll_by_tracked(_surface, (double)(dyPt * scale));
-    _needsFrame = YES;
+    if ([self isMouseCaptured]) {
+        [self tx_sendMouseScrollRowsForDeltaPx:dyPt * scale atPoint:_scrollLastPoint];
+    } else {
+        ghostty_surface_smooth_scroll_by_tracked(_surface, (double)(dyPt * scale));
+        _needsFrame = YES;
+    }
 }
 
 // Bring the viewport back to a whole row once a scroll stops:
@@ -921,35 +1130,42 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     return state.row >= state.max_row;
 }
 
+- (void)scrollToBottom {
+    if (!_surface) return;
+    [self tx_stopScrollMomentum];
+    ghostty_surface_smooth_scroll_s state;
+    memset(&state, 0, sizeof(state));
+    ghostty_surface_smooth_scroll(_surface, &state);
+    if (!state.available || state.cell_height == 0 || state.max_row == 0) return;
+    // Same sign as the pinch-anchor restore: delta is row minus
+    // target, and a negative scroll moves toward the bottom.
+    int64_t deltaRows = (int64_t)state.row - (int64_t)state.max_row;
+    if (deltaRows != 0) {
+        ghostty_surface_smooth_scroll_by(_surface, (double)deltaRows * (double)state.cell_height);
+        _needsFrame = YES;
+    }
+    [self tx_settleScrollToRow];
+}
+
 #pragma mark - UIGestureRecognizerDelegate
 
-// The scroll pan must not steal the exit drag: a downward drag
-// that starts in the top strip while the terminal is at the
-// bottom belongs to the controller's exit pan (it returns to the
-// startup screen). A drag up from there is a scroll into the
-// history, and a drag from anywhere else is a scroll, so those
-// begin. The exit pan's own gate (it only fires when the drag
-// began at the bottom) keeps a scroll that lands at the bottom
-// from dismissing.
+// No gate here: the translation check that used to yield a
+// downward drag in the top strip was dead code — at shouldBegin
+// time the recognizer has barely moved, so the translation is
+// ~0 and the return NO was unreachable. The real mechanism is
+// simultaneous recognition (below) plus the at-bottom clamp: the
+// controller's onExitPan: decides on velocity and direction at
+// Ended, and a scroll that lands at the bottom does not dismiss.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (![gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
-    UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
-    CGPoint location = [pan locationInView:self];
-    if (location.y >= TXConfigExitPanTopStripPt) return YES;
-    // In the top strip: only yield a downward drag at the bottom.
-    // An upward drag is a scroll; a downward drag while scrolled
-    // up is a scroll back toward the prompt.
-    if (![self isScrolledToBottom]) return YES;
-    CGPoint translation = [pan translationInView:self];
-    if (translation.y <= 0) return YES;
-    return NO;
+    (void)gestureRecognizer;
+    return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     // The pinch (two fingers) and the tap never conflict with a
-    // one-finger pan; the exit pan is coordinated in
-    // shouldBegin above, so simultaneous recognition is safe.
+    // one-finger pan; the exit pan decides on velocity/direction
+    // at Ended, so simultaneous recognition is safe.
     (void)gestureRecognizer; (void)otherGestureRecognizer;
     return YES;
 }
@@ -1033,6 +1249,21 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     _focused = focused;
     if (_surface) ghostty_surface_set_focus(_surface, focused);
     _needsFrame = YES;
+}
+
+// The sidebar is open over the terminal: pause the tick link so
+// Ghostty stops rendering full frames underneath it, and resume
+// when the sidebar closes. Deliberately not
+// ghostty_surface_set_occlusion: its semantics are unverified.
+// The owed frame is left owed, so it draws on uncover.
+- (void)setCovered:(BOOL)covered {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setCovered:covered]; });
+        return;
+    }
+    _covered = covered;
+    _tickLink.paused = covered || self.window == nil;
+    if (!covered) _needsFrame = YES;
 }
 
 - (NSString *)visibleScreenText {
@@ -1134,9 +1365,11 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     if (!ghostty_surface_has_selection(_surface)) return;
     // A click clears Ghostty's selection (the reference's
     // sendTapClick notes the same: a click ends any selection).
-    // The mouse is not captured while a selection exists, so the
-    // click reaches nothing in the guest. The point does not
-    // matter for clearing; use the top-left cell.
+    // But when the mouse is captured the click would reach the
+    // guest app as a press/release at (0,0), so skip it: there
+    // is no non-mouse clear in the C API, and the selection
+    // simply stays until the guest releases the mouse.
+    if ([self isMouseCaptured]) return;
     ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
     ghostty_surface_mouse_pos(_surface, 0, 0, mods);
     ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
@@ -1146,6 +1379,7 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
 
 - (void)dealloc {
     TXLogEngine(@"TXGhosttyView dealloc");
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_tickLink invalidate];
     _tickLink = nil;
     [self tx_stopScrollMomentum];

@@ -210,6 +210,10 @@ static BOOL TXRPPairingResolve(void) {
 - (void)cancelWithReason:(NSString *)reason {
     if (!self.session) return;
     txRPPairingCancelFn(self.session);
+    if (self.session) txRPPairingFreeFn(self.session);
+    self.session = NULL;
+    [self.deadlineTimer invalidate];
+    self.deadlineTimer = nil;
     [self stopAdvertising];
     self.phase = reason ? TXOnDevicePairingPhaseFailed : TXOnDevicePairingPhaseIdle;
     if (reason) {
@@ -291,6 +295,10 @@ static BOOL TXRPPairingResolve(void) {
 
 - (void)fail:(NSString *)message {
     if (self.session) txRPPairingCancelFn(self.session);
+    if (self.session) txRPPairingFreeFn(self.session);
+    self.session = NULL;
+    [self.deadlineTimer invalidate];
+    self.deadlineTimer = nil;
     [self stopAdvertising];
     self.phase = TXOnDevicePairingPhaseFailed;
     [self log:@"failed"];

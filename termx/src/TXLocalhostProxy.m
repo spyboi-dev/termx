@@ -57,7 +57,9 @@ static NSString * const kTXLocalhostPortsDefaultsKey = @"termx.localhostPorts";
 
 + (NSArray<NSNumber *> *)configuredPorts {
     NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kTXLocalhostPortsDefaultsKey];
-    if (saved.count == 0) {
+    // An explicitly saved empty list means "no ports": only fall
+    // back to the defaults when nothing was ever saved (nil).
+    if (saved == nil) {
         static const uint16_t defaults[] = { TX_LOCALHOST_DEFAULT_PORTS };
         NSMutableArray<NSNumber *> *ports = [NSMutableArray array];
         for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {

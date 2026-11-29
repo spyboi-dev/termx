@@ -583,7 +583,8 @@ didFinishDownloadingToURL:(NSURL*)location {
                                                           error:&moveError];
     if (!moved) {
         TXLogEngine(@"Could not save the download: %@", moveError.localizedDescription ?: @"?");
-        [self finish:NO error:@"could not save the download"];
+        [self finish:NO error:[NSString stringWithFormat:@"could not save the download: %@",
+                               moveError.localizedDescription ?: @"unknown error"]];
         return;
     }
     [self runPipelineFromGz];
@@ -623,11 +624,27 @@ didCompleteWithError:(NSError*)error {
         [self finish:NO error:@"the phone ran out of free space while downloading — free some space and try again"];
         return;
     }
-    TXLogEngine(@"Download failed at %@ of %@: %@",
+    // HTTP status when the server answered (item 12): the task's
+    // response carries it; 0 when there was no HTTP response at all.
+    NSInteger httpStatus = 0;
+    if ([task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        httpStatus = ((NSHTTPURLResponse *)task.response).statusCode;
+    }
+    TXLogEngine(@"Download failed at %@ of %@: %@ (HTTP %ld)",
                 TXFormatBytes((unsigned long long)MAX(0, self.received)),
                 TXFormatBytes((unsigned long long)MAX(0, self.expected)),
-                error.localizedDescription ?: @"?");
-    [self finish:NO error:@"download failed — check Wi-Fi and try again"];
+                error.localizedDescription ?: @"?",
+                (long)httpStatus);
+    // The failure used to be shown as a generic "check Wi-Fi"
+    // (item 12): carry the real reason — and the HTTP status when
+    // the server answered — into the user-facing status text.
+    if (httpStatus != 0) {
+        [self finish:NO error:[NSString stringWithFormat:@"download failed (HTTP %ld): %@",
+                               (long)httpStatus, error.localizedDescription ?: @"unknown error"]];
+    } else {
+        [self finish:NO error:[NSString stringWithFormat:@"download failed: %@",
+                               error.localizedDescription ?: @"unknown error"]];
+    }
 }
 
 - (void)URLSessionDidFinishEventsForBackgroundURLSession:(NSURLSession*)session {
@@ -901,9 +918,14 @@ static NSString* const kVerifiedRootfsKey = @"app.termx.ios.verified-rootfs";
               progress:(void (^)(double, NSString*, int64_t, int64_t))progress
             completion:(void (^)(BOOL, NSString*))completion {
     // The installed check below can SHA-256 a 1 GiB image: never on
-    // the main thread. The whole start runs on a background queue;
-    // progress/completion hop to the main queue themselves.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // the main thread. The whole start runs on the serial install
+    // pipeline queue, not the global queue (item 10): two Install
+    // taps on the global queue ran installGuestToOnQueue:
+    // concurrently and overwrote each other's progress/completion.
+    // Serialised here, the second tap sees the first's live install
+    // and is rejected with its progress (see installGuestToOnQueue:).
+    // Progress/completion hop to the main queue themselves.
+    dispatch_async(TXInstallPipelineQueue(), ^{
         [self installGuestToOnQueue:rootfsPath progress:progress completion:completion];
     });
 }
@@ -926,6 +948,25 @@ static NSString* const kVerifiedRootfsKey = @"app.termx.ios.verified-rootfs";
         return;
     }
     TXRootfsDownload* download = [TXRootfsDownload active];
+    // A live install owns this download object (item 10): its
+    // completion has not fired yet, so a second Install tap must
+    // not overwrite download.progress/completion and lose the first
+    // completion. Report the in-flight progress to the new caller
+    // and return; the first completion still owns the finish. (A
+    // task with no live completion — e.g. relaunched while the
+    // background session ran — still takes the attach path below.)
+    if (download.completion && !download.completionCalled) {
+        TXLogEngine(@"Install already in flight — reporting its current progress instead of starting a second one");
+        if (progress) {
+            double f = (download.expected > 0 && download.received >= 0)
+                ? (double)download.received / (double)download.expected * 0.6 : 0.0;
+            int64_t r = download.received, e = download.expected;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                progress(f, @"Downloading Debian image…", r, e);
+            });
+        }
+        return;
+    }
     // A download is already in flight (e.g. the app was relaunched
     // while the background session was running): attach the new
     // progress/completion blocks to it instead of starting a second.
