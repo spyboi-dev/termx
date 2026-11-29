@@ -31,6 +31,9 @@
 #import "TXGhosttyView.h"
 #import "TXLog.h"
 #import "TXTerminalTheme.h"
+#import "TXAboutViewController.h"
+#import "TXLocalhostDetailViewController.h"
+#import "TXLogViewController.h"
 #import "TXSettingsViewController.h"
 #import "TXTerminalSessionManager.h"
 #import "TXTheme.h"
@@ -40,6 +43,10 @@
 - (void)chromeLightHaptic;
 - (void)chromeMediumHaptic;
 - (void)chromeSelectionHaptic;
+// Sidebar helpers (Sessions section): a dark circular button and
+// a nav row, the Grok sidebar's shapes.
+- (UIButton *)tx_sidebarCircleButtonWithSymbol:(NSString *)symbol action:(SEL)action;
+- (UIButton *)tx_sidebarNavRowWithSymbol:(NSString *)symbol title:(NSString *)title action:(SEL)action;
 // Edge fades (the scroll edge effect): build the top/bottom
 // fade strips and recolor them when the theme changes. Each
 // strip is a TXEdgeFadeView drawing a vertical gradient in
@@ -127,6 +134,55 @@
 
 @end
 
+// The sidebar's status banner: a blue gradient card, the Grok
+// Premium Offer card's shape in TermX's terms — the guest's
+// identity (Debian 13, Linux 6.18, tmux) instead of a promo, and
+// its button opens the engine log instead of claiming an offer.
+// The gradient is drawn in drawRect like the edge fades, not a
+// CAGradientLayer, so it always spans the card with no frame
+// syncing to keep up. The corner radius is on the layer; the
+// view clips to it.
+@interface TXSidebarBannerView : UIView
+@end
+
+@implementation TXSidebarBannerView
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        self.opaque = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.contentMode = UIViewContentModeRedraw;
+        self.userInteractionEnabled = NO;
+        self.layer.cornerRadius = 24;
+        self.layer.masksToBounds = YES;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    CGContextRef cg = UIGraphicsGetCurrentContext();
+    if (!cg) return;
+    CGFloat w = CGRectGetWidth(self.bounds);
+    CGFloat h = CGRectGetHeight(self.bounds);
+    if (w <= 0 || h <= 0) return;
+    // Deep blue at the bottom, brighter blue at the top, the
+    // Premium Offer card's gradient: #1D4ED8 to #3B82F6.
+    CGFloat top[4] = {59.0 / 255, 130.0 / 255, 246.0 / 255, 1};
+    CGFloat bottom[4] = {29.0 / 255, 78.0 / 255, 216.0 / 255, 1};
+    for (CGFloat y = 0; y < h; y += 1) {
+        CGFloat t = y / h;
+        CGFloat r = bottom[0] + (top[0] - bottom[0]) * (1 - t);
+        CGFloat g = bottom[1] + (top[1] - bottom[1]) * (1 - t);
+        CGFloat b = bottom[2] + (top[2] - bottom[2]) * (1 - t);
+        CGContextSetRGBFillColor(cg, r, g, b, 1);
+        CGContextFillRect(cg, CGRectMake(0, y, w, 1));
+    }
+}
+
+@end
+
 static const uint8_t kFnBytes[12][6] = {
     {0x1B, 'O', 'P'}, {0x1B, 'O', 'Q'}, {0x1B, 'O', 'R'}, {0x1B, 'O', 'S'},
     {0x1B, '[', '1', '5', '~'}, {0x1B, '[', '1', '7', '~'},
@@ -176,16 +232,17 @@ static const size_t kFnLens[12] = {3, 3, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5};
 @end
 
 // Liquid Glass for the custom views that really need it: the
-// sidebar panel. Apple's doc says standard bars and buttons pick
+// key row toolbar. Apple's doc says standard bars and buttons pick
 // up Liquid Glass automatically, and custom backgrounds only
 // interfere — so the buttons inside a glass surface are plain
 // icons, never glass buttons of their own, and a button standing
 // alone over the terminal is a glass button itself:
 // glass on glass is the double ring the user saw (a glass
-// container's edge plus the button's own glass edge). The sidebar
+// container's edge plus the button's own glass edge). The key row
 // is one glass surface; the icons on top of it are plain. The
-// glass is the panel's background; the session cards on top of it
-// are plain rows, no glass.
+// glass is the toolbar's background; the keys on top of it are
+// plain circles, no glass. The sidebar is not glass any more:
+// it is pure black, the Grok sidebar's shape.
 static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
     UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -245,12 +302,19 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIButton *_copyButton; // secondary-row Copy, kept so onCopyAll can show "Copied"
     UILabel *_guestStatusLabel; // "Guest stopped/failed" notice over the terminal
     NSUInteger _copyFeedbackGeneration; // Copy taps, so a later tap's "Copied" is not cut short by an earlier tap's timer
-    // Multiple windows (Swipterm's UI): the floating top buttons and the sidebar.
+    // Multiple windows: the floating top buttons and the sidebar.
+    // The sidebar is the Grok sidebar's shape — full-screen, pure
+    // black, profile row on top, guest status banner, nav rows,
+    // the window list, and a bottom bar with Settings, search and
+    // a new-window button — not the old 300 pt glass panel.
     TXTerminalSessionManager *_sessionManager;
-    UIView *_sidebarView; // slides in from the left, terminal dimmed behind
-    UIView *_sidebarDimView;
-    UIStackView *_sidebarSessionStack; // session cards, rebuilt on change
+    UIView *_sidebarView; // full width, slides in from the left
+    UIStackView *_sidebarSessionStack; // window cards, rebuilt on change
     NSLayoutConstraint *_sidebarLeadingConstraint; // -width when closed, 0 open
+    NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // lifts over the keyboard while searching
+    UITextField *_sidebarSearchField; // filters the window list
+    NSString *_sidebarSearchText; // current filter, nil/empty means all windows
+    UIView *_sidebarBottomBar; // gear, search, new-window: the swipe-to-close guard
     BOOL _sidebarVisible;
 }
 
@@ -264,6 +328,17 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(terminalThemeDidChange:)
                                                  name:TXTerminalThemeDidChangeNotification
+                                               object:nil];
+    // The sidebar's search keyboard lifts the bottom bar above it
+    // (tx_sidebarKeyboardWillShow/Hide); removed with everything
+    // else in dealloc, which removes all observers for self.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_sidebarKeyboardWillShow:)
+                                                 name:UIKeyboardWillShowNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_sidebarKeyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification
                                                object:nil];
     _keyHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [_keyHaptic prepare];
@@ -678,114 +753,291 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     ]];
 
     // Multiple windows: the session manager (tmux in the guest)
-    // and the sidebar (Swipterm's session list, sliding over the
-    // terminal, which dims behind it). The manager owns the session
-    // list; this controller owns the UI and feeds it the Ghostty
-    // surface for the tmux keystrokes.
+    // and the sidebar (the Grok sidebar's shape, full-screen and
+    // pure black). The manager owns the session list; this
+    // controller owns the UI and feeds it the Ghostty surface for
+    // the tmux keystrokes.
     _sessionManager = [[TXTerminalSessionManager alloc] init];
     _sessionManager.output = _output;
     _sessionManager.delegate = self;
 
-    // Dim view over the terminal while the sidebar is open; a tap
-    // on it closes the sidebar.
-    _sidebarDimView = [[UIView alloc] init];
-    _sidebarDimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
-    _sidebarDimView.translatesAutoresizingMaskIntoConstraints = NO;
-    _sidebarDimView.hidden = YES;
-    _sidebarDimView.alpha = 0;
-    [self.view addSubview:_sidebarDimView];
-    UITapGestureRecognizer *dimTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(onSidebarDimTap)];
-    [_sidebarDimView addGestureRecognizer:dimTap];
-
-    // The sidebar itself: 300 pt wide (Swipterm's width), full
-    // height, hidden off-screen left until opened. Liquid Glass,
-    // not a hand-made blur: the system glass material, so the
-    // terminal behind shows through the panel the way Swipterm's
-    // sidebar does. The session cards on top of it are plain rows.
+    // The sidebar, the Grok sidebar's shape: full-screen and pure
+    // black, hidden off-screen left until opened. No dim view and
+    // no glass — the panel covers the whole screen, so there is
+    // nothing behind it to dim or show through. The profile row,
+    // the banner and the nav rows are fixed at the top; the window
+    // list scrolls; the bottom bar is fixed at the bottom.
     _sidebarView = [[UIView alloc] init];
-    _sidebarView.backgroundColor = [UIColor clearColor];
+    _sidebarView.backgroundColor = [UIColor blackColor];
     _sidebarView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_sidebarView];
-    UIVisualEffectView *sidebarGlass = TXLiquidGlassEffectView();
-    [_sidebarView insertSubview:sidebarGlass atIndex:0];
+    CGFloat sidebarWidth = self.view.bounds.size.width;
+    if (sidebarWidth <= 0) sidebarWidth = 430;
     _sidebarLeadingConstraint = [_sidebarView.leadingAnchor
-        constraintEqualToAnchor:self.view.leadingAnchor constant:-300];
+        constraintEqualToAnchor:self.view.leadingAnchor constant:-sidebarWidth];
     _sidebarLeadingConstraint.active = YES;
     [NSLayoutConstraint activateConstraints:@[
-        [_sidebarDimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [_sidebarDimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_sidebarDimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_sidebarDimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [_sidebarView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [_sidebarView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [_sidebarView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [_sidebarView.widthAnchor constraintEqualToConstant:300],
-        [sidebarGlass.topAnchor constraintEqualToAnchor:_sidebarView.topAnchor],
-        [sidebarGlass.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
-        [sidebarGlass.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [sidebarGlass.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor],
+        [_sidebarView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor],
     ]];
 
-    // Sidebar header: "TermX" bold on the left, the + and the panel
-    // icon on the right, all circular like Swipterm's.
-    UILabel *sidebarTitle = [[UILabel alloc] init];
-    sidebarTitle.font = [UIFont boldSystemFontOfSize:20];
-    sidebarTitle.textColor = [UIColor whiteColor];
-    sidebarTitle.text = @"TermX";
-    sidebarTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sidebarView addSubview:sidebarTitle];
-    UIButton *sidebarAddButton = [self plainIconButtonWithSymbol:@"plus" action:@selector(onNewSession)];
-    sidebarAddButton.accessibilityLabel = @"New session";
-    sidebarAddButton.accessibilityHint = @"Opens a new terminal window.";
-    [_sidebarView addSubview:sidebarAddButton];
-    UIButton *sidebarPanelButton = [self plainIconButtonWithSymbol:@"sidebar.left" action:@selector(onToggleSidebar)];
-    sidebarPanelButton.accessibilityLabel = @"Hide sessions";
-    sidebarPanelButton.accessibilityHint = @"Hides the session list.";
-    [_sidebarView addSubview:sidebarPanelButton];
+    // Profile row: the guest's identity (termx@iphone, the shell
+    // prompt's user@host) in a dark circle with a terminal glyph,
+    // a chevron, and the >> collapse button on the right — the
+    // Grok profile row's shape. Tapping the profile opens About;
+    // >> closes the sidebar.
+    UIButton *profileButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    profileButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [profileButton addTarget:self action:@selector(onSidebarProfile) forControlEvents:UIControlEventTouchUpInside];
+    profileButton.accessibilityLabel = @"About";
+    profileButton.accessibilityHint = @"Opens the About screen.";
+    [_sidebarView addSubview:profileButton];
+    UIView *avatarCircle = [[UIView alloc] init];
+    avatarCircle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    avatarCircle.layer.cornerRadius = 22;
+    avatarCircle.translatesAutoresizingMaskIntoConstraints = NO;
+    avatarCircle.userInteractionEnabled = NO;
+    [profileButton addSubview:avatarCircle];
+    UIImageView *avatarIcon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"terminal" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]]];
+    avatarIcon.tintColor = [UIColor whiteColor];
+    avatarIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    avatarIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [avatarCircle addSubview:avatarIcon];
+    UILabel *profileName = [[UILabel alloc] init];
+    profileName.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    profileName.textColor = [UIColor whiteColor];
+    profileName.text = @"termx@iphone";
+    profileName.translatesAutoresizingMaskIntoConstraints = NO;
+    [profileButton addSubview:profileName];
+    UIImageView *profileChevron = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"chevron.down" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIFontWeightSemibold]]];
+    profileChevron.tintColor = TXThemeSecondaryTextColor();
+    profileChevron.translatesAutoresizingMaskIntoConstraints = NO;
+    profileChevron.contentMode = UIViewContentModeScaleAspectFit;
+    [profileButton addSubview:profileChevron];
+    UIButton *collapseButton = [self tx_sidebarCircleButtonWithSymbol:@"chevron.right.2" action:@selector(onSidebarCollapse)];
+    collapseButton.accessibilityLabel = @"Hide sidebar";
+    collapseButton.accessibilityHint = @"Closes the sidebar.";
+    [_sidebarView addSubview:collapseButton];
 
-    // Session cards: a scrollable vertical stack, rebuilt whenever
-    // the session list changes.
+    // Guest status banner: the Premium Offer card's shape — a
+    // full-width rounded gradient card with a glyph, a bold title,
+    // a subtitle, and a pill button on the right — with the guest's
+    // identity instead of a promo. The button opens the engine log.
+    UIView *banner = [[UIView alloc] init];
+    banner.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sidebarView addSubview:banner];
+    TXSidebarBannerView *bannerGradient = [[TXSidebarBannerView alloc] init];
+    bannerGradient.translatesAutoresizingMaskIntoConstraints = NO;
+    [banner addSubview:bannerGradient];
+    UIImageView *bannerIcon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"terminal" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIFontWeightMedium]]];
+    bannerIcon.tintColor = [UIColor whiteColor];
+    bannerIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    bannerIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [banner addSubview:bannerIcon];
+    UILabel *bannerTitle = [[UILabel alloc] init];
+    bannerTitle.font = [UIFont boldSystemFontOfSize:22];
+    bannerTitle.textColor = [UIColor whiteColor];
+    bannerTitle.text = @"Debian 13";
+    bannerTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [banner addSubview:bannerTitle];
+    UILabel *bannerSubtitle = [[UILabel alloc] init];
+    bannerSubtitle.font = [UIFont systemFontOfSize:16];
+    bannerSubtitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.70];
+    bannerSubtitle.text = @"Linux 6.18 · tmux";
+    bannerSubtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [banner addSubview:bannerSubtitle];
+    UIButton *bannerButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    bannerButton.backgroundColor = [UIColor colorWithRed:30.0 / 255 green:64.0 / 255 blue:175.0 / 255 alpha:1.0];
+    bannerButton.layer.cornerRadius = 22;
+    bannerButton.clipsToBounds = YES;
+    bannerButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [bannerButton setTitle:@"Log" forState:UIControlStateNormal];
+    bannerButton.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
+    [bannerButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [bannerButton addTarget:self action:@selector(onOpenEngineLog) forControlEvents:UIControlEventTouchUpInside];
+    bannerButton.accessibilityLabel = @"Engine log";
+    bannerButton.accessibilityHint = @"Opens the engine log.";
+    [banner addSubview:bannerButton];
+
+    // Nav rows: New Window, Files, Localhost — the Grok
+    // Automations/Projects/Grok Bot rows' shape, a big icon and a
+    // big label per row. New Window is also the compose button,
+    // the same way Grok has both a New conversation item and a
+    // compose button.
+    UIButton *newWindowRow = [self tx_sidebarNavRowWithSymbol:@"plus" title:@"New Window" action:@selector(onNewSession)];
+    [_sidebarView addSubview:newWindowRow];
+    UIButton *filesRow = [self tx_sidebarNavRowWithSymbol:@"folder" title:@"Files" action:@selector(onOpenFiles)];
+    [_sidebarView addSubview:filesRow];
+    UIButton *localhostRow = [self tx_sidebarNavRowWithSymbol:@"globe" title:@"Localhost" action:@selector(onOpenLocalhost)];
+    [_sidebarView addSubview:localhostRow];
+
+    // "Windows": the section header over the window list, the
+    // Grok "Conversations" header's shape.
+    UILabel *windowsHeader = [[UILabel alloc] init];
+    windowsHeader.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    windowsHeader.textColor = TXThemeSecondaryTextColor();
+    windowsHeader.text = @"Windows";
+    windowsHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sidebarView addSubview:windowsHeader];
+
+    // Window cards: a scrollable vertical stack, rebuilt whenever
+    // the session list changes or the search filter changes.
     UIScrollView *sidebarScroll = [[UIScrollView alloc] init];
     sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarScroll];
     _sidebarSessionStack = [[UIStackView alloc] init];
     _sidebarSessionStack.axis = UILayoutConstraintAxisVertical;
-    _sidebarSessionStack.spacing = 4;
+    _sidebarSessionStack.spacing = 6;
     _sidebarSessionStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebarScroll addSubview:_sidebarSessionStack];
 
-    // Sidebar bottom row: the gear (Settings) and, next to it, the
-    // folder (Files), both circular like Swipterm's gear.
-    UIButton *gearButton = [self plainIconButtonWithSymbol:@"gearshape" action:@selector(onOpenSettings)];
+    // Bottom bar: the gear (Settings), a search pill that filters
+    // the window list, and a light compose circle that opens a new
+    // window — the Grok bottom bar's shape.
+    UIView *bottomBar = [[UIView alloc] init];
+    bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sidebarView addSubview:bottomBar];
+    _sidebarBottomBar = bottomBar;
+    UIButton *gearButton = [self tx_sidebarCircleButtonWithSymbol:@"gearshape" action:@selector(onOpenSettings)];
     gearButton.accessibilityLabel = @"Settings";
     gearButton.accessibilityHint = @"Opens Settings.";
-    [_sidebarView addSubview:gearButton];
-    UIButton *filesButton = [self plainIconButtonWithSymbol:@"folder" action:@selector(onOpenFiles)];
-    filesButton.accessibilityLabel = @"Files";
-    filesButton.accessibilityHint = @"Opens the TermX folder in the Files app.";
-    [_sidebarView addSubview:filesButton];
+    [bottomBar addSubview:gearButton];
+    UIView *searchPill = [[UIView alloc] init];
+    searchPill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    searchPill.layer.cornerRadius = 26;
+    searchPill.clipsToBounds = YES;
+    searchPill.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomBar addSubview:searchPill];
+    UIImageView *searchIcon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIFontWeightMedium]]];
+    searchIcon.tintColor = TXThemeSecondaryTextColor();
+    searchIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    searchIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [searchPill addSubview:searchIcon];
+    UITextField *searchField = [[UITextField alloc] init];
+    searchField.translatesAutoresizingMaskIntoConstraints = NO;
+    searchField.font = [UIFont systemFontOfSize:17];
+    searchField.textColor = [UIColor whiteColor];
+    searchField.tintColor = [UIColor whiteColor];
+    searchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Search"
+        attributes:@{NSForegroundColorAttributeName: TXThemeSecondaryTextColor()}];
+    searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    searchField.returnKeyType = UIReturnKeySearch;
+    searchField.delegate = self;
+    searchField.accessibilityLabel = @"Search windows";
+    searchField.accessibilityHint = @"Filters the window list.";
+    [searchField addTarget:self action:@selector(onSidebarSearchChanged:) forControlEvents:UIControlEventEditingChanged];
+    [searchPill addSubview:searchField];
+    _sidebarSearchField = searchField;
+    UIButton *composeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    composeButton.translatesAutoresizingMaskIntoConstraints = NO;
+    composeButton.backgroundColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    composeButton.layer.cornerRadius = 26;
+    composeButton.clipsToBounds = YES;
+    [composeButton setImage:[UIImage systemImageNamed:@"square.and.pencil" withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIFontWeightMedium]]
+                   forState:UIControlStateNormal];
+    composeButton.tintColor = [UIColor blackColor];
+    [composeButton addTarget:self action:@selector(onNewSession) forControlEvents:UIControlEventTouchUpInside];
+    composeButton.accessibilityLabel = @"New window";
+    composeButton.accessibilityHint = @"Opens a new terminal window.";
+    [bottomBar addSubview:composeButton];
 
+    _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12];
     [NSLayoutConstraint activateConstraints:@[
-        [sidebarTitle.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
-        [sidebarTitle.topAnchor constraintEqualToAnchor:_sidebarView.topAnchor constant:12],
-        [sidebarTitle.centerYAnchor constraintEqualToAnchor:sidebarAddButton.centerYAnchor],
-        [sidebarPanelButton.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
-        [sidebarPanelButton.topAnchor constraintEqualToAnchor:_sidebarView.topAnchor constant:8],
-        [sidebarAddButton.trailingAnchor constraintEqualToAnchor:sidebarPanelButton.leadingAnchor constant:-8],
-        [sidebarAddButton.centerYAnchor constraintEqualToAnchor:sidebarPanelButton.centerYAnchor],
-        [sidebarScroll.topAnchor constraintEqualToAnchor:sidebarPanelButton.bottomAnchor constant:8],
+        [profileButton.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:20],
+        [profileButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [profileButton.heightAnchor constraintEqualToConstant:56],
+        [profileButton.trailingAnchor constraintEqualToAnchor:profileChevron.trailingAnchor],
+        [avatarCircle.leadingAnchor constraintEqualToAnchor:profileButton.leadingAnchor],
+        [avatarCircle.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
+        [avatarCircle.widthAnchor constraintEqualToConstant:44],
+        [avatarCircle.heightAnchor constraintEqualToConstant:44],
+        [avatarIcon.centerXAnchor constraintEqualToAnchor:avatarCircle.centerXAnchor],
+        [avatarIcon.centerYAnchor constraintEqualToAnchor:avatarCircle.centerYAnchor],
+        [avatarIcon.widthAnchor constraintEqualToConstant:24],
+        [avatarIcon.heightAnchor constraintEqualToConstant:24],
+        [profileName.leadingAnchor constraintEqualToAnchor:avatarCircle.trailingAnchor constant:12],
+        [profileName.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
+        [profileChevron.leadingAnchor constraintEqualToAnchor:profileName.trailingAnchor constant:6],
+        [profileChevron.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
+        [profileChevron.widthAnchor constraintEqualToConstant:16],
+        [profileChevron.heightAnchor constraintEqualToConstant:16],
+        [profileButton.trailingAnchor constraintLessThanOrEqualToAnchor:collapseButton.leadingAnchor constant:-8],
+        [collapseButton.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-20],
+        [collapseButton.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
+        [banner.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
+        [banner.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
+        [banner.topAnchor constraintEqualToAnchor:profileButton.bottomAnchor constant:16],
+        [banner.heightAnchor constraintEqualToConstant:92],
+        [bannerGradient.topAnchor constraintEqualToAnchor:banner.topAnchor],
+        [bannerGradient.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor],
+        [bannerGradient.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
+        [bannerGradient.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor],
+        [bannerIcon.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:20],
+        [bannerIcon.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
+        [bannerIcon.widthAnchor constraintEqualToConstant:30],
+        [bannerIcon.heightAnchor constraintEqualToConstant:30],
+        [bannerTitle.leadingAnchor constraintEqualToAnchor:bannerIcon.trailingAnchor constant:12],
+        [bannerTitle.topAnchor constraintEqualToAnchor:banner.topAnchor constant:20],
+        [bannerTitle.trailingAnchor constraintLessThanOrEqualToAnchor:bannerButton.leadingAnchor constant:-8],
+        [bannerSubtitle.leadingAnchor constraintEqualToAnchor:bannerTitle.leadingAnchor],
+        [bannerSubtitle.topAnchor constraintEqualToAnchor:bannerTitle.bottomAnchor constant:4],
+        [bannerSubtitle.trailingAnchor constraintLessThanOrEqualToAnchor:bannerButton.leadingAnchor constant:-8],
+        [bannerButton.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-16],
+        [bannerButton.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
+        [bannerButton.heightAnchor constraintEqualToConstant:44],
+        [bannerButton.widthAnchor constraintEqualToConstant:72],
+        [newWindowRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
+        [newWindowRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
+        [newWindowRow.topAnchor constraintEqualToAnchor:banner.bottomAnchor constant:20],
+        [filesRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
+        [filesRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
+        [filesRow.topAnchor constraintEqualToAnchor:newWindowRow.bottomAnchor constant:8],
+        [localhostRow.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
+        [localhostRow.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
+        [localhostRow.topAnchor constraintEqualToAnchor:filesRow.bottomAnchor constant:8],
+        [windowsHeader.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:20],
+        [windowsHeader.topAnchor constraintEqualToAnchor:localhostRow.bottomAnchor constant:24],
+        [sidebarScroll.topAnchor constraintEqualToAnchor:windowsHeader.bottomAnchor constant:8],
         [sidebarScroll.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
         [sidebarScroll.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [sidebarScroll.bottomAnchor constraintEqualToAnchor:gearButton.topAnchor constant:-8],
-        [_sidebarSessionStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:12],
-        [_sidebarSessionStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-12],
+        [sidebarScroll.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor constant:-8],
+        [_sidebarSessionStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:16],
+        [_sidebarSessionStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-16],
         [_sidebarSessionStack.topAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.topAnchor constant:8],
         [_sidebarSessionStack.bottomAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.bottomAnchor constant:-8],
-        [_sidebarSessionStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-24],
-        [gearButton.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
-        [gearButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [filesButton.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:12],
-        [filesButton.centerYAnchor constraintEqualToAnchor:gearButton.centerYAnchor],
+        [_sidebarSessionStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-32],
+        [bottomBar.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
+        [bottomBar.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
+        [bottomBar.heightAnchor constraintEqualToConstant:64],
+        _sidebarBottomBarBottomConstraint,
+        [gearButton.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
+        [gearButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [composeButton.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
+        [composeButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [composeButton.widthAnchor constraintEqualToConstant:52],
+        [composeButton.heightAnchor constraintEqualToConstant:52],
+        [searchPill.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:12],
+        [searchPill.trailingAnchor constraintEqualToAnchor:composeButton.leadingAnchor constant:-12],
+        [searchPill.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [searchPill.heightAnchor constraintEqualToConstant:52],
+        [searchIcon.leadingAnchor constraintEqualToAnchor:searchPill.leadingAnchor constant:16],
+        [searchIcon.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [searchIcon.widthAnchor constraintEqualToConstant:20],
+        [searchIcon.heightAnchor constraintEqualToConstant:20],
+        [searchField.leadingAnchor constraintEqualToAnchor:searchIcon.trailingAnchor constant:8],
+        [searchField.trailingAnchor constraintEqualToAnchor:searchPill.trailingAnchor constant:-12],
+        [searchField.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [searchField.heightAnchor constraintEqualToConstant:44],
     ]];
 
     // Swipe in from the left edge to open the sidebar, the way the
@@ -795,6 +1047,15 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         initWithTarget:self action:@selector(onSidebarEdgePan:)];
     edgePan.edges = UIRectEdgeLeft;
     [self.view addGestureRecognizer:edgePan];
+    // Swipe left on the sidebar closes it, the way a sheet
+    // dismisses. The delegate keeps it off the bottom bar, so a
+    // swipe starting on the search field never closes the sidebar
+    // under the user's finger.
+    UISwipeGestureRecognizer *closeSwipe = [[UISwipeGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onSidebarSwipeLeft:)];
+    closeSwipe.direction = UISwipeGestureRecognizerDirectionLeft;
+    closeSwipe.delegate = self;
+    [_sidebarView addGestureRecognizer:closeSwipe];
 
     [self rebuildSidebarSessions];
 
@@ -1408,6 +1669,62 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     return b;
 }
 
+// A dark circular button for the sidebar: white at 10% fill with
+// a white icon, the Grok collapse and gear buttons' shape. The
+// sidebar is pure black, not glass, so a plain icon would float
+// without an edge; the dark fill gives it one.
+- (UIButton *)tx_sidebarCircleButtonWithSymbol:(NSString *)symbol action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    b.layer.cornerRadius = 22;
+    b.clipsToBounds = YES;
+    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]]
+       forState:UIControlStateNormal];
+    b.tintColor = [UIColor whiteColor];
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [NSLayoutConstraint activateConstraints:@[
+        [b.widthAnchor constraintEqualToConstant:44],
+        [b.heightAnchor constraintEqualToConstant:44],
+    ]];
+    return b;
+}
+
+// A sidebar nav row: a big gray icon and a big white label, the
+// Grok Automations/Projects rows' shape. The whole row is the
+// button, so the tap target is the full width.
+- (UIButton *)tx_sidebarNavRowWithSymbol:(NSString *)symbol title:(NSString *)title action:(SEL)action {
+    UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    row.accessibilityLabel = title;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:symbol withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightRegular]]];
+    icon.tintColor = [UIColor colorWithWhite:0.6 alpha:1.0];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    [row addSubview:icon];
+    UILabel *label = [[UILabel alloc] init];
+    label.font = [UIFont systemFontOfSize:26 weight:UIFontWeightRegular];
+    label.textColor = [UIColor whiteColor];
+    label.text = title;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:56],
+        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
+        [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:28],
+        [icon.heightAnchor constraintEqualToConstant:28],
+        [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:16],
+        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [label.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
+    ]];
+    return row;
+}
+
 // Haptics for the chrome only (top buttons, sidebar, Settings): one
 // short tap per interaction, never a buzz. Typing and the key row
 // are untouched. Light for plain button taps, selection for a state
@@ -1438,11 +1755,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (visible == _sidebarVisible) return;
     _sidebarVisible = visible;
     if (visible) {
-        // The keyboard would cover the sidebar's bottom row (gear
-        // and Files); dismiss it while the sidebar is open, the way
-        // Swipterm shows the sidebar without a keyboard.
+        // The keyboard would cover the sidebar's bottom bar; dismiss
+        // it while the sidebar is open. Tapping the search pill
+        // brings it back for filtering.
         [self.view endEditing:YES];
-        _sidebarDimView.hidden = NO;
         if (animated) {
             // Cards stagger in: each starts slightly left and
             // transparent, then springs to place one after another,
@@ -1465,16 +1781,24 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
                 card.transform = CGAffineTransformIdentity;
             }
         }
+    } else {
+        // A closed sidebar forgets the search filter, so the list
+        // is whole again next time it opens.
+        _sidebarSearchText = nil;
+        _sidebarSearchField.text = nil;
+        [self rebuildSidebarSessions];
     }
-    _sidebarLeadingConstraint.constant = visible ? 0 : -300;
+    // Full width: the closed constant is the live width, not a
+    // fixed 300, so the panel is fully off-screen at any size.
+    CGFloat sidebarWidth = self.view.bounds.size.width;
+    if (sidebarWidth <= 0) sidebarWidth = 430;
+    _sidebarLeadingConstraint.constant = visible ? 0 : -sidebarWidth;
     void (^animations)(void) = ^{
         [self.view layoutIfNeeded];
-        self->_sidebarDimView.alpha = visible ? 1 : 0;
     };
     void (^completion)(BOOL) = ^(BOOL finished) {
         (void)finished;
         if (!visible) {
-            self->_sidebarDimView.hidden = YES;
             // Back to typing: refocus the keyboard once the
             // sidebar is gone.
             [self->_input becomeFirstResponder];
@@ -1482,8 +1806,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     };
     if (animated) {
         // Spring, not a hard cut: the panel slides with a soft
-        // spring and the dim fades in sync with it, the way
-        // Swipterm's split-view sidebar moves.
+        // spring, the way a split-view sidebar moves.
         [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0 options:UIViewAnimationOptionCurveEaseOut animations:animations completion:completion];
     } else {
         animations();
@@ -1491,9 +1814,87 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
 }
 
-- (void)onSidebarDimTap {
+// The >> collapse button in the profile row: closes the sidebar.
+- (void)onSidebarCollapse {
     [self chromeSelectionHaptic];
     [self setSidebarVisible:NO animated:YES];
+}
+
+// Swipe left on the sidebar closes it. The delegate keeps this
+// off the bottom bar (see gestureRecognizer:shouldReceiveTouch:).
+- (void)onSidebarSwipeLeft:(UISwipeGestureRecognizer *)swipe {
+    (void)swipe;
+    [self chromeSelectionHaptic];
+    [self setSidebarVisible:NO animated:YES];
+}
+
+// The profile row: opens About, the guest's identity screen.
+- (void)onSidebarProfile {
+    [self chromeLightHaptic];
+    [self tx_presentSidebarDetail:[[TXAboutViewController alloc] init]];
+}
+
+// Present a sidebar destination (About, engine log, Localhost)
+// full-screen in a navigation controller with a Done button, the
+// startup screen's pattern. The sidebar closes underneath it.
+- (void)tx_presentSidebarDetail:(UIViewController *)vc {
+    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                        target:self
+                                                                                        action:@selector(tx_dismissSidebarDetail)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self setSidebarVisible:NO animated:NO];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)tx_dismissSidebarDetail {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+// The banner's Log button: the engine log (engine.log, then the
+// guest console), live.
+- (void)onOpenEngineLog {
+    [self chromeLightHaptic];
+    [self tx_presentSidebarDetail:[[TXLogViewController alloc] init]];
+}
+
+// The Localhost nav row: the guest's 127.0.0.1 services, in table
+// form (the same source as the About Localhost card).
+- (void)onOpenLocalhost {
+    [self chromeLightHaptic];
+    [self tx_presentSidebarDetail:[[TXLocalhostDetailViewController alloc] init]];
+}
+
+// The search pill: typing filters the window list live.
+- (void)onSidebarSearchChanged:(UITextField *)field {
+    _sidebarSearchText = field.text;
+    [self rebuildSidebarSessions];
+}
+
+// While the search keyboard is up, the bottom bar lifts above it
+// so the search pill stays visible and usable. The bar is anchored
+// to the safe bottom with constant -12, so the keyboard constant is
+// the keyboard height minus the safe inset, plus the same 12.
+- (void)tx_sidebarKeyboardWillShow:(NSNotification *)note {
+    if (!_sidebarVisible) return;
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGFloat kbHeight = CGRectGetHeight(endFrame);
+    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    UIViewAnimationOptions curve = (UIViewAnimationOptions)([note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16);
+    _sidebarBottomBarBottomConstraint.constant = -(kbHeight - self.view.safeAreaInsets.bottom + 12);
+    [UIView animateWithDuration:duration delay:0 options:curve animations:^{
+        [self.view layoutIfNeeded];
+    } completion:nil];
+}
+
+- (void)tx_sidebarKeyboardWillHide:(NSNotification *)note {
+    if (!_sidebarVisible) return;
+    NSTimeInterval duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    UIViewAnimationOptions curve = (UIViewAnimationOptions)([note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16);
+    _sidebarBottomBarBottomConstraint.constant = -12;
+    [UIView animateWithDuration:duration delay:0 options:curve animations:^{
+        [self.view layoutIfNeeded];
+    } completion:nil];
 }
 
 - (void)onSidebarEdgePan:(UIScreenEdgePanGestureRecognizer *)pan {
@@ -1503,47 +1904,57 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
 }
 
-// Rebuild the sidebar's session cards from the manager's list.
-// Each card: a terminal icon, the session name, and an X to close
-// it (hidden when it is the only session). The selected card gets
-// the lighter rounded fill, like Swipterm's. Tapping a card
-// switches to that session; tapping its X closes it.
+// Rebuild the sidebar's window cards from the manager's list.
+// Each card: the display name on top and the stable tmux name
+// below it, the Grok conversation card's shape — a title and a
+// dimmed subtitle, no icon. The selected card gets the dark gray
+// rounded fill; unselected cards stay clear. An X closes the
+// window (hidden when it is the only one). Tapping a card
+// switches to that window; tapping its X closes it. The search
+// pill filters by display name or tmux name; the tag is the
+// manager's index, so a filtered list still switches and closes
+// the right window.
 - (void)rebuildSidebarSessions {
     for (UIView *view in _sidebarSessionStack.arrangedSubviews) {
         [_sidebarSessionStack removeArrangedSubview:view];
         [view removeFromSuperview];
     }
     NSArray<TXTerminalSession *> *sessions = _sessionManager.sessions;
+    NSString *filter = _sidebarSearchText;
+    BOOL filtering = (filter.length > 0);
+    NSUInteger shown = 0;
     for (NSUInteger i = 0; i < sessions.count; i++) {
         TXTerminalSession *session = sessions[i];
+        if (filtering &&
+            [session.displayName rangeOfString:filter options:NSCaseInsensitiveSearch].location == NSNotFound &&
+            [session.tmuxName rangeOfString:filter options:NSCaseInsensitiveSearch].location == NSNotFound) {
+            continue;
+        }
+        shown++;
         BOOL selected = (i == _sessionManager.currentIndex);
         UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        // Plain rows over the sidebar's glass: no glass on the
-        // cards themselves. The selected card gets a plain lighter
-        // fill; unselected cards stay clear, like Swipterm's.
         card.backgroundColor = selected
-            ? [UIColor colorWithWhite:1.0 alpha:0.10]
+            ? [UIColor colorWithWhite:0.11 alpha:1.0]
             : [UIColor clearColor];
-        card.layer.cornerRadius = 12;
+        card.layer.cornerRadius = 16;
         card.clipsToBounds = YES;
         card.tag = (NSInteger)i;
         [card addTarget:self action:@selector(onSelectSession:) forControlEvents:UIControlEventTouchUpInside];
         card.accessibilityLabel = session.displayName;
         card.accessibilityHint = @"Switches to this terminal window.";
-        UIImageView *icon = [[UIImageView alloc] initWithImage:
-            [UIImage systemImageNamed:@"terminal" withConfiguration:
-                [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightMedium]]];
-        icon.tintColor = [UIColor whiteColor];
-        icon.translatesAutoresizingMaskIntoConstraints = NO;
-        icon.contentMode = UIViewContentModeScaleAspectFit;
-        [card addSubview:icon];
         UILabel *name = [[UILabel alloc] init];
-        name.font = [UIFont systemFontOfSize:17 weight:selected ? UIFontWeightMedium : UIFontWeightRegular];
+        name.font = [UIFont systemFontOfSize:20 weight:selected ? UIFontWeightSemibold : UIFontWeightRegular];
         name.textColor = [UIColor whiteColor];
         name.text = session.displayName;
         name.translatesAutoresizingMaskIntoConstraints = NO;
         [card addSubview:name];
+        UILabel *detail = [[UILabel alloc] init];
+        detail.font = [UIFont systemFontOfSize:15];
+        detail.textColor = TXThemeSecondaryTextColor();
+        detail.text = session.tmuxName;
+        detail.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:detail];
         UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
         [closeButton setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:
@@ -1558,20 +1969,32 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         closeButton.hidden = (sessions.count <= 1);
         [card addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [card.heightAnchor constraintEqualToConstant:48],
-            [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
-            [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-            [icon.widthAnchor constraintEqualToConstant:22],
-            [icon.heightAnchor constraintEqualToConstant:22],
-            [name.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:10],
-            [name.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+            [card.heightAnchor constraintEqualToConstant:68],
+            [name.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+            [name.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
             [name.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
-            [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-4],
+            [detail.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+            [detail.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:2],
+            [detail.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
+            [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8],
             [closeButton.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
             [closeButton.widthAnchor constraintEqualToConstant:32],
             [closeButton.heightAnchor constraintEqualToConstant:32],
         ]];
         [_sidebarSessionStack addArrangedSubview:card];
+    }
+    if (filtering && shown == 0) {
+        UILabel *empty = [[UILabel alloc] init];
+        empty.font = [UIFont systemFontOfSize:17];
+        empty.textColor = TXThemeSecondaryTextColor();
+        empty.text = [NSString stringWithFormat:@"No windows match \"%@\"", filter];
+        empty.numberOfLines = 0;
+        empty.translatesAutoresizingMaskIntoConstraints = NO;
+        [_sidebarSessionStack addArrangedSubview:empty];
+        [NSLayoutConstraint activateConstraints:@[
+            [empty.leadingAnchor constraintEqualToAnchor:_sidebarSessionStack.leadingAnchor constant:4],
+            [empty.trailingAnchor constraintEqualToAnchor:_sidebarSessionStack.trailingAnchor constant:-4],
+        ]];
     }
 }
 
@@ -1985,6 +2408,28 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     return YES;
 }
 
+// The sidebar's swipe-to-close must not fire from the bottom bar:
+// a swipe starting on the search field, the gear or the compose
+// button would close the sidebar while the user is trying to use
+// it. Touches anywhere else in the sidebar may close it.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    if (touch.view && _sidebarBottomBar && [touch.view isDescendantOfView:_sidebarBottomBar]) return NO;
+    return YES;
+}
+
+// Rotation while the sidebar is closed: the closed leading
+// constant is the width at toggle time, so a rotation would leave
+// the panel peeking in. Keep it fully off-screen at the live
+// width. While open the constant stays 0.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!_sidebarVisible && _sidebarLeadingConstraint) {
+        CGFloat sidebarWidth = self.view.bounds.size.width;
+        if (sidebarWidth > 0) _sidebarLeadingConstraint.constant = -sidebarWidth;
+    }
+}
+
 #pragma mark - Engine delegate
 
 - (void)termXEngineDidChangeState:(TermXState)state status:(NSString *)status {
@@ -2044,9 +2489,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // through shouldChangeCharactersInRange: (a UITextField never
 // inserts a newline). Without this method Return does nothing and
 // the command never runs. Send Ghostty's Enter and keep the
-// keyboard up.
+// keyboard up. Return in the sidebar's search field is the one
+// exception: it dismisses the keyboard instead of typing Enter
+// into the terminal.
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    (void)textField;
+    if (textField == _sidebarSearchField) {
+        [textField resignFirstResponder];
+        return NO;
+    }
     [_output sendKey:GHOSTTY_KEY_ENTER mods:[self latchedMods]];
     [self releaseAlt];
     [self releaseCtrl];
