@@ -1229,7 +1229,16 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [sidebarContentStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-32],
         [bottomBar.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
         [bottomBar.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
-        [bottomBar.heightAnchor constraintGreaterThanOrEqualToConstant:64],
+        // Exact height, not >=: the bar's top is the scroll view's
+        // bottom, and the bar holds only centered 44 pt buttons,
+        // which pin neither its top nor its bottom. With only a
+        // >= height the bar's height is ambiguous, and the solver
+        // resolved it by stretching the bar to 747 pt and collapsing
+        // the scroll view to 0 — the whole middle rendered empty
+        // while the content (contentSize 510) existed. A fixed 64
+        // pins the bar's top at 822, the scroll view at 683 tall,
+        // and the buttons at 854.
+        [bottomBar.heightAnchor constraintEqualToConstant:64],
         _sidebarBottomBarBottomConstraint,
         [gearButton.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
         [gearButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
@@ -2168,6 +2177,13 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     };
     void (^completion)(BOOL) = ^(BOOL finished) {
         (void)finished;
+        if (visible) {
+            // The pre-animation log (in the open branch) is taken
+            // while the panel is still off-screen; log again once
+            // the slide settles, so a future log shows the
+            // on-screen frames, not just the pre-animation ones.
+            [self tx_logSidebarState:@"open-settled"];
+        }
         if (!visible) {
             // Back to typing: refocus the keyboard once the
             // sidebar is gone.
