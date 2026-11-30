@@ -125,6 +125,7 @@ ld64.lld-18 -arch arm64 -platform_version ios $MIN 26.5 \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework Metal -framework MetalKit \
   -framework CoreText -framework CoreLocation -framework IOSurface \
+  -framework CoreImage \
   -framework Security -framework BackgroundTasks -framework UserNotifications \
   -lz -lobjc -lSystem -lc++ \
   -o "$APP/TermX"

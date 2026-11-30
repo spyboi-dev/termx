@@ -20,4 +20,12 @@
 // can set the live font size. Weak; the terminal owns it.
 @property (nonatomic, weak) TXGhosttyView *terminalOutput;
 
+// The sidebar's Startup and Files rows live here now. The terminal
+// sets these handlers; Settings dismisses its own navigation
+// controller first, then calls the handler, so the handler only
+// does its own step (dismiss the terminal for Startup, open the
+// TermX folder for Files).
+@property (nonatomic, copy) void (^returnToStartupHandler)(void);
+@property (nonatomic, copy) void (^openFilesHandler)(void);
+
 @end

@@ -43,17 +43,26 @@ typedef NS_ENUM(NSInteger, TXSettingsSection) {
 };
 
 // Container rows, in the screenshot's order (JIT, Data Size,
-// Reset), with the keep-alive toggle, the Localhost row and the
-// Haptics toggle inserted before Reset, so Reset stays last
-// (destructive).
+// Reset), with the keep-alive toggle, the Localhost row, the
+// Files row and the Haptics toggle inserted before Reset, so
+// Reset stays last (destructive).
 typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     TXSettingsContainerRowJIT = 0,
     TXSettingsContainerRowDataSize,
     TXSettingsContainerRowBackground,
     TXSettingsContainerRowLocalhost,
+    TXSettingsContainerRowFiles,
     TXSettingsContainerRowHaptics,
     TXSettingsContainerRowReset,
     TXSettingsContainerRowCount,
+};
+
+// About rows: the About page, then Startup (the way back to the
+// startup screen, which used to be a sidebar nav row).
+typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
+    TXSettingsAboutRowAbout = 0,
+    TXSettingsAboutRowStartup,
+    TXSettingsAboutRowCount,
 };
 
 @interface TXSettingsViewController ()
@@ -134,7 +143,7 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     switch (section) {
         case TXSettingsSectionContainer: return TXSettingsContainerRowCount;
         case TXSettingsSectionTerminal: return 1;
-        case TXSettingsSectionAbout: return 1;
+        case TXSettingsSectionAbout: return TXSettingsAboutRowCount;
         default: return 0;
     }
 }
@@ -213,6 +222,12 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 break;
             }
+            case TXSettingsContainerRowFiles: {
+                cell.textLabel.text = @"Files";
+                cell.detailTextLabel.text = @"TermX folder";
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
             case TXSettingsContainerRowHaptics: {
                 cell.textLabel.text = @"Haptics";
                 self.hapticsSwitch.on = [[NSUserDefaults standardUserDefaults]
@@ -232,8 +247,20 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
         cell.textLabel.text = @"Ghostty Configuration";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if (indexPath.section == TXSettingsSectionAbout) {
-        cell.textLabel.text = @"About";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        switch (indexPath.row) {
+            case TXSettingsAboutRowAbout: {
+                cell.textLabel.text = @"About";
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
+            case TXSettingsAboutRowStartup: {
+                cell.textLabel.text = @"Startup";
+                cell.detailTextLabel.text = @"Return to the startup screen";
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
+            default: break;
+        }
     }
     return cell;
 }
@@ -254,6 +281,13 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
                 [self.navigationController pushViewController:detail animated:YES];
                 break;
             }
+            case TXSettingsContainerRowFiles: {
+                [self rowHapticTap];
+                [self.navigationController dismissViewControllerAnimated:NO completion:^{
+                    if (self.openFilesHandler) self.openFilesHandler();
+                }];
+                break;
+            }
             case TXSettingsContainerRowReset:
                 [self rowHapticTap];
                 [self onResetGuestData];
@@ -267,9 +301,22 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
         detail.terminalOutput = self.terminalOutput;
         [self.navigationController pushViewController:detail animated:YES];
     } else if (indexPath.section == TXSettingsSectionAbout) {
-        [self rowHapticTap];
-        TXAboutViewController *about = [[TXAboutViewController alloc] init];
-        [self.navigationController pushViewController:about animated:YES];
+        switch (indexPath.row) {
+            case TXSettingsAboutRowAbout: {
+                [self rowHapticTap];
+                TXAboutViewController *about = [[TXAboutViewController alloc] init];
+                [self.navigationController pushViewController:about animated:YES];
+                break;
+            }
+            case TXSettingsAboutRowStartup: {
+                [self rowHapticTap];
+                [self.navigationController dismissViewControllerAnimated:NO completion:^{
+                    if (self.returnToStartupHandler) self.returnToStartupHandler();
+                }];
+                break;
+            }
+            default: break;
+        }
     }
 }
 

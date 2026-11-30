@@ -37,16 +37,20 @@
 #import "TXSettingsViewController.h"
 #import "TXTerminalSessionManager.h"
 #import "TXTheme.h"
+#import <CoreImage/CoreImage.h>
+
+// The sidebar panel is 72% of the screen width, Swipterm's
+// partial-width panel, so the terminal peeks on the right.
+static const CGFloat kTXSidebarWidthFraction = 0.72;
 
 @interface TerminalViewController () <KernEngineDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate, TXTerminalSessionManagerDelegate, UIDocumentPickerDelegate, UIEditMenuInteractionDelegate>
 // Chrome helpers (Sessions section): haptics.
 - (void)chromeLightHaptic;
 - (void)chromeMediumHaptic;
 - (void)chromeSelectionHaptic;
-// Sidebar helpers (Sessions section): a dark circular button and
-// a nav row, the Grok sidebar's shapes.
+// Sidebar helpers (Sessions section): a dark circular button,
+// Swipterm's sidebar chrome.
 - (UIButton *)tx_sidebarCircleButtonWithSymbol:(NSString *)symbol action:(SEL)action;
-- (UIButton *)tx_sidebarNavRowWithSymbol:(NSString *)symbol title:(NSString *)title action:(SEL)action;
 // Edge fades (the scroll edge effect): build the top/bottom
 // fade strips and recolor them when the theme changes. Each
 // strip is a TXEdgeFadeView drawing a vertical gradient in
@@ -62,11 +66,11 @@
 - (void)tx_applyThemeToChrome;
 - (void)tx_applyAccessibilityDisplaySettings;
 - (void)tx_updateTerminalAccessibilityValue;
-- (void)tx_updateSidebarCompactLayout;
 - (void)tx_logSidebarState:(NSString *)label;
+- (void)tx_updateSidebarBackgroundMask;
+- (UIImage *)tx_sidebarBlurredSnapshot;
 - (BOOL)tx_hapticsEnabled;
 - (void)tx_repositionBootPromptIfNeeded;
-- (void)onOpenStartup;
 @end
 
 // The scroll edge fade, drawn directly in drawRect: with the
@@ -146,56 +150,6 @@
 
 @end
 
-// The sidebar's status banner: a blue gradient card, the Grok
-// Premium Offer card's shape in TermX's terms — the guest's
-// identity (Debian 13, Linux 6.18, tmux) instead of a promo, and
-// its button opens the engine log instead of claiming an offer.
-// The gradient is drawn in drawRect like the edge fades, not a
-// CAGradientLayer, so it always spans the card with no frame
-// syncing to keep up. The corner radius is on the layer; the
-// view clips to it.
-@interface TXSidebarBannerView : UIView
-@end
-
-@implementation TXSidebarBannerView
-
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        self.opaque = NO;
-        self.backgroundColor = [UIColor clearColor];
-        self.contentMode = UIViewContentModeRedraw;
-        self.userInteractionEnabled = NO;
-        self.layer.cornerRadius = 24;
-        self.layer.masksToBounds = YES;
-    }
-    return self;
-}
-
-- (void)drawRect:(CGRect)rect {
-    (void)rect;
-    CGContextRef cg = UIGraphicsGetCurrentContext();
-    if (!cg) return;
-    CGFloat w = CGRectGetWidth(self.bounds);
-    CGFloat h = CGRectGetHeight(self.bounds);
-    if (w <= 0 || h <= 0) return;
-    // Deep blue at the bottom, brighter blue at the top, the
-    // Premium Offer card's gradient: #1D4ED8 to #2563EB. The top
-    // stop is #2563EB, not #3B82F6: white 22 pt bold on #3B82F6
-    // is only 3.68:1, and the 16 pt subtitle needs 4.5:1.
-    CGFloat top[4] = {37.0 / 255, 99.0 / 255, 235.0 / 255, 1};
-    CGFloat bottom[4] = {29.0 / 255, 78.0 / 255, 216.0 / 255, 1};
-    for (CGFloat y = 0; y < h; y += 1) {
-        CGFloat t = y / h;
-        CGFloat r = bottom[0] + (top[0] - bottom[0]) * (1 - t);
-        CGFloat g = bottom[1] + (top[1] - bottom[1]) * (1 - t);
-        CGFloat b = bottom[2] + (top[2] - bottom[2]) * (1 - t);
-        CGContextSetRGBFillColor(cg, r, g, b, 1);
-        CGContextFillRect(cg, CGRectMake(0, y, w, 1));
-    }
-}
-
-@end
 
 // F1-F12 go through Ghostty's key path (addGhosttyKey), not legacy
 // byte tables: Ghostty's encoder adapts to application cursor keys
@@ -328,9 +282,11 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIButton *_panelButton; // top Sessions button, re-tinted on theme change
     UIButton *_addButton; // top + button, re-tinted on theme change
     UIVisualEffectView *_toolbarGlass; // key-row glass, hidden under Reduce Transparency
-    UIButton *_sidebarProfileButton; // first sidebar element, for VoiceOver layout change
-    NSLayoutConstraint *_bannerHeightConstraint; // >=92, or 0 in compact height
-    NSLayoutConstraint *_bannerZeroHeightConstraint; // 0 in compact height only
+    UILabel *_sidebarTitleLabel; // sidebar header title, first sidebar element for VoiceOver
+    UIView *_sidebarDismissOverlay; // transparent strip over the peeking terminal, tap closes the sidebar
+    UIView *_sidebarBackgroundView; // panel bg: solid black with a gradient mask fading its right edge into the blur
+    UIImageView *_sidebarBlurImageView; // blurred snapshot of the terminal, shown behind the panel while it is open
+    UIView *_sidebarDimView; // black dim over the blur, so the terminal recedes behind the panel
     BOOL _sidebarHasOpenedOnce; // card stagger runs on the first open only
     BOOL _userHasTyped; // any key/typed input since boot, gates prompt-row repositioning
     CGSize _lastLayoutSize; // last laid-out size, for rotation detection
@@ -339,17 +295,18 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UILabel *_guestStatusLabel; // "Guest stopped/failed" notice over the terminal
     NSUInteger _copyFeedbackGeneration; // Copy taps, so a later tap's "Copied" is not cut short by an earlier tap's timer
     // Multiple windows: the floating top buttons and the sidebar.
-    // The sidebar is the Grok sidebar's shape — full-screen, pure
-    // black, profile row on top, guest status banner, nav rows,
-    // the window list, and a bottom bar with Settings and Files —
-    // not the old 300 pt glass panel.
+    // The sidebar is Swipterm's shape with the Muse effect — a
+    // partial-width panel, header on top, the window list, and
+    // floating bottom controls (gear, Files),
+    // over a blurred and dimmed terminal, the panel's edge
+    // fading into the blur — not the old full-screen panel.
     TXTerminalSessionManager *_sessionManager;
-    UIView *_sidebarView; // full width, slides in from the left
+    UIView *_sidebarView; // partial width, slides in from the left
     UIStackView *_sidebarSessionStack; // window cards, rebuilt on change
-    UIStackView *_sidebarContentStack; // banner, nav rows, header, cards: the scroll view's content
+    UIStackView *_sidebarContentStack; // the session stack: the scroll view's content
     NSLayoutConstraint *_sidebarLeadingConstraint; // -width when closed, 0 open
     NSLayoutConstraint *_sidebarBottomBarBottomConstraint; // -46 from the sidebar bottom (34 home indicator + 12)
-    UIView *_sidebarBottomBar; // gear, files: the swipe-to-close guard
+    UIView *_sidebarBottomBar; // bottom controls (gear, Files): the swipe-to-close guard
     BOOL _sidebarVisible;
     // Paste serialisation: a generation counter (a new paste, a
     // dismiss, a window switch or a guest death invalidates the
@@ -953,297 +910,243 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _sessionManager.output = _output;
     _sessionManager.delegate = self;
 
-    // The sidebar, the Grok sidebar's shape: full-screen and pure
-    // black, hidden off-screen left until opened. No dim view and
-    // no glass — the panel covers the whole screen, so there is
-    // nothing behind it to dim or show through. The profile row,
-    // the banner and the nav rows are fixed at the top; the window
-    // list scrolls; the bottom bar is fixed at the bottom.
+    // The sidebar, Swipterm's shape with the Muse effect: a
+    // partial-width panel (72% of the screen) with the terminal
+    // peeking on the right, hidden off-screen left until opened.
+    // The terminal behind is heavily blurred and dimmed while the
+    // panel is open, and the panel's right edge fades into the
+    // blur instead of ending in a hard line. The header (title,
+    // >> to close) is fixed at the top, the window list scrolls,
+    // and floating bottom controls (gear, Files) sit at the foot.
+    // Nothing else: no banner, no nav rows, no section header —
+    // the sidebar is the windows, Settings and Files.
+    // Localhost and Startup live in Settings now
+    // (Localhost was already there).
     _sidebarView = [[UIView alloc] init];
-    _sidebarView.backgroundColor = [UIColor blackColor];
+    _sidebarView.backgroundColor = [UIColor clearColor];
     _sidebarView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_sidebarView];
-    CGFloat sidebarWidth = self.view.bounds.size.width;
-    if (sidebarWidth <= 0) sidebarWidth = 430;
+    // The blur and the dim sit behind the panel: the terminal,
+    // blurred and dimmed, is what the panel melts into. The blur
+    // is a snapshot, not a UIVisualEffectView — a live blur does
+    // not capture the Ghostty Metal layer, so it never showed.
+    // Both start hidden; setSidebarVisible fills and fades them
+    // in when the sidebar opens.
+    UIImageView *blurImageView = [[UIImageView alloc] init];
+    blurImageView.contentMode = UIViewContentModeScaleToFill;
+    blurImageView.translatesAutoresizingMaskIntoConstraints = NO;
+    blurImageView.hidden = YES;
+    [self.view insertSubview:blurImageView belowSubview:_sidebarView];
+    _sidebarBlurImageView = blurImageView;
+    UIView *dimView = [[UIView alloc] init];
+    dimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    dimView.translatesAutoresizingMaskIntoConstraints = NO;
+    dimView.hidden = YES;
+    [self.view insertSubview:dimView belowSubview:_sidebarView];
+    _sidebarDimView = dimView;
+    [NSLayoutConstraint activateConstraints:@[
+        [blurImageView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [blurImageView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [blurImageView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [blurImageView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [dimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [dimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [dimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [dimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    ]];
+    // The panel's own background: solid black, with a gradient
+    // mask that fades it out over the last tenth of its width, so
+    // the panel melts into the blurred terminal instead of ending
+    // in a hard line. The mask's frame is kept in sync with the
+    // panel in viewDidLayoutSubviews. The content sits on top of
+    // this view, so only the background fades — the title, the >>
+    // and the cards stay fully legible.
+    UIView *sidebarBackground = [[UIView alloc] init];
+    sidebarBackground.backgroundColor = [UIColor blackColor];
+    sidebarBackground.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sidebarView addSubview:sidebarBackground];
+    _sidebarBackgroundView = sidebarBackground;
+    [NSLayoutConstraint activateConstraints:@[
+        [sidebarBackground.topAnchor constraintEqualToAnchor:_sidebarView.topAnchor],
+        [sidebarBackground.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor],
+        [sidebarBackground.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
+        [sidebarBackground.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
+    ]];
+    [self tx_updateSidebarBackgroundMask];
+    CGFloat sidebarWidth = self.view.bounds.size.width * kTXSidebarWidthFraction;
+    if (sidebarWidth <= 0) sidebarWidth = 310;
     _sidebarLeadingConstraint = [_sidebarView.leadingAnchor
         constraintEqualToAnchor:self.view.leadingAnchor constant:-sidebarWidth];
     _sidebarLeadingConstraint.active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [_sidebarView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [_sidebarView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [_sidebarView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor],
+        [_sidebarView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:kTXSidebarWidthFraction],
+    ]];
+    // A tap on the terminal peeking past the panel closes the
+    // sidebar. The overlay is transparent, so the terminal shows
+    // through it, and it only covers the strip the panel does
+    // not — taps on the panel itself still reach the panel.
+    UIView *dismissOverlay = [[UIView alloc] init];
+    dismissOverlay.backgroundColor = [UIColor clearColor];
+    dismissOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    dismissOverlay.hidden = YES;
+    [self.view addSubview:dismissOverlay];
+    _sidebarDismissOverlay = dismissOverlay;
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onSidebarCollapse)];
+    [dismissOverlay addGestureRecognizer:dismissTap];
+    [NSLayoutConstraint activateConstraints:@[
+        [dismissOverlay.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [dismissOverlay.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [dismissOverlay.leadingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
+        [dismissOverlay.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];
 
-    // Profile row: the guest's identity (termx@iphone, the shell
-    // prompt's user@host) in a dark circle with a terminal glyph,
-    // a chevron, and the >> collapse button on the right — the
-    // Grok profile row's shape. Tapping the profile opens About;
-    // >> closes the sidebar.
-    UIButton *profileButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    profileButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [profileButton addTarget:self action:@selector(onSidebarProfile) forControlEvents:UIControlEventTouchUpInside];
-    // VoiceOver reads the identity too, not just the destination:
-    // "About, termx@iphone".
-    profileButton.accessibilityLabel = @"About, termx@iphone";
-    profileButton.accessibilityHint = @"Opens the About screen.";
-    [_sidebarView addSubview:profileButton];
-    _sidebarProfileButton = profileButton;
-    UIView *avatarCircle = [[UIView alloc] init];
-    avatarCircle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
-    avatarCircle.layer.cornerRadius = 22;
-    avatarCircle.translatesAutoresizingMaskIntoConstraints = NO;
-    avatarCircle.userInteractionEnabled = NO;
-    [profileButton addSubview:avatarCircle];
-    UIImageView *avatarIcon = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:@"terminal" withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]]];
-    avatarIcon.tintColor = [UIColor whiteColor];
-    avatarIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    avatarIcon.contentMode = UIViewContentModeScaleAspectFit;
-    [avatarCircle addSubview:avatarIcon];
-    UILabel *profileName = [[UILabel alloc] init];
-    profileName.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
-    profileName.adjustsFontForContentSizeCategory = YES;
-    profileName.numberOfLines = 0;
-    profileName.textColor = [UIColor whiteColor];
-    profileName.text = @"termx@iphone";
-    profileName.translatesAutoresizingMaskIntoConstraints = NO;
-    [profileButton addSubview:profileName];
-    UIImageView *profileChevron = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:@"chevron.down" withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIFontWeightSemibold]]];
-    profileChevron.tintColor = TXThemeSecondaryTextColor();
-    profileChevron.translatesAutoresizingMaskIntoConstraints = NO;
-    profileChevron.contentMode = UIViewContentModeScaleAspectFit;
-    [profileButton addSubview:profileChevron];
-    UIButton *collapseButton = [self tx_sidebarCircleButtonWithSymbol:@"chevron.right.2" action:@selector(onSidebarCollapse)];
-    collapseButton.accessibilityLabel = @"Hide sidebar";
-    collapseButton.accessibilityHint = @"Closes the sidebar.";
-    [_sidebarView addSubview:collapseButton];
-
-    // Guest status banner: the Premium Offer card's shape — a
-    // full-width rounded gradient card with a glyph, a bold title,
-    // a subtitle, and a pill button on the right — with the guest's
-    // identity instead of a promo. The button opens the engine log.
-    UIView *banner = [[UIView alloc] init];
-    banner.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sidebarView addSubview:banner];
-    TXSidebarBannerView *bannerGradient = [[TXSidebarBannerView alloc] init];
-    bannerGradient.translatesAutoresizingMaskIntoConstraints = NO;
-    [banner addSubview:bannerGradient];
-    UIImageView *bannerIcon = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:@"terminal" withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIFontWeightMedium]]];
-    bannerIcon.tintColor = [UIColor whiteColor];
-    bannerIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    bannerIcon.contentMode = UIViewContentModeScaleAspectFit;
-    [banner addSubview:bannerIcon];
-    UILabel *bannerTitle = [[UILabel alloc] init];
-    bannerTitle.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2].pointSize weight:UIFontWeightBold];
-    bannerTitle.adjustsFontForContentSizeCategory = YES;
-    bannerTitle.numberOfLines = 0;
-    bannerTitle.textColor = [UIColor whiteColor];
-    bannerTitle.text = @"Debian 13";
-    bannerTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    [banner addSubview:bannerTitle];
-    UILabel *bannerSubtitle = [[UILabel alloc] init];
-    bannerSubtitle.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize];
-    bannerSubtitle.adjustsFontForContentSizeCategory = YES;
-    bannerSubtitle.numberOfLines = 0;
-    // Full-opacity white: 70% white on the blue gradient was
-    // 2.59:1 at the top — below 4.5:1 for 16 pt regular text.
-    // Full white on the gradient's mid #2C68E7 is 4.95:1.
-    bannerSubtitle.textColor = [UIColor whiteColor];
-    bannerSubtitle.text = @"Linux 6.18 · tmux";
-    bannerSubtitle.translatesAutoresizingMaskIntoConstraints = NO;
-    [banner addSubview:bannerSubtitle];
-    UIButton *bannerButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    bannerButton.backgroundColor = [UIColor colorWithRed:30.0 / 255 green:64.0 / 255 blue:175.0 / 255 alpha:1.0];
-    bannerButton.layer.cornerRadius = 22;
-    bannerButton.clipsToBounds = YES;
-    bannerButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [bannerButton setTitle:@"Log" forState:UIControlStateNormal];
-    bannerButton.titleLabel.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
-    bannerButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [bannerButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [bannerButton addTarget:self action:@selector(onOpenEngineLog) forControlEvents:UIControlEventTouchUpInside];
-    bannerButton.accessibilityLabel = @"Engine log";
-    bannerButton.accessibilityHint = @"Opens the engine log.";
-    [banner addSubview:bannerButton];
-
-    // Nav rows: New Window, Files, Localhost — the Grok
-    // Automations/Projects/Grok Bot rows' shape, a big icon and a
-    // big label per row. New Window is also the compose button,
-    // the same way Grok has both a New conversation item and a
-    // compose button.
-    UIButton *newWindowRow = [self tx_sidebarNavRowWithSymbol:@"plus" title:@"New Window" action:@selector(onNewSession)];
-    newWindowRow.accessibilityHint = @"Opens a new terminal window.";
-    [_sidebarView addSubview:newWindowRow];
-    UIButton *filesRow = [self tx_sidebarNavRowWithSymbol:@"folder" title:@"Files" action:@selector(onOpenFiles)];
-    filesRow.accessibilityHint = @"Opens the TermX folder in Files.";
-    [_sidebarView addSubview:filesRow];
-    UIButton *localhostRow = [self tx_sidebarNavRowWithSymbol:@"globe" title:@"Localhost" action:@selector(onOpenLocalhost)];
-    localhostRow.accessibilityHint = @"Shows the guest's local services.";
-    [_sidebarView addSubview:localhostRow];
-    // Startup: the visible way back to the startup screen. The
-    // downward swipe from the top strip still works as the
-    // shortcut, but the only way back must not be an invisible
-    // gesture.
-    UIButton *startupRow = [self tx_sidebarNavRowWithSymbol:@"house" title:@"Startup" action:@selector(onOpenStartup)];
-    startupRow.accessibilityHint = @"Returns to the startup screen.";
-    [_sidebarView addSubview:startupRow];
-
-    // "Windows": the section header over the window list, the
-    // Grok "Conversations" header's shape.
-    UILabel *windowsHeader = [[UILabel alloc] init];
-    windowsHeader.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:UIFontWeightSemibold];
-    windowsHeader.adjustsFontForContentSizeCategory = YES;
-    windowsHeader.accessibilityTraits = UIAccessibilityTraitHeader;
-    windowsHeader.textColor = TXThemeSecondaryTextColor();
-    windowsHeader.text = @"Windows";
-    windowsHeader.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sidebarView addSubview:windowsHeader];
-
-    // Window cards: a scrollable vertical stack, rebuilt whenever
-    // the session list changes.
+    // Header: the app name on the left (tap opens About), a
+    // circular + for a new window and a circular >> to close on
+    // the right — Swipterm's header shape. The + lives here, in
+    // the header, so there is exactly one new-window action.
+    UILabel *sidebarTitle = [[UILabel alloc] init];
+    sidebarTitle.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2].pointSize weight:UIFontWeightBold];
+    sidebarTitle.adjustsFontForContentSizeCategory = YES;
+    sidebarTitle.numberOfLines = 1;
+    sidebarTitle.textColor = [UIColor whiteColor];
+    sidebarTitle.text = @"TermX";
+    sidebarTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    sidebarTitle.accessibilityTraits = UIAccessibilityTraitHeader;
+    sidebarTitle.userInteractionEnabled = YES;
+    sidebarTitle.accessibilityLabel = @"TermX, About";
+    sidebarTitle.accessibilityHint = @"Opens the About screen.";
+    [_sidebarView addSubview:sidebarTitle];
+    _sidebarTitleLabel = sidebarTitle;
+    UITapGestureRecognizer *sidebarTitleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onSidebarTitle)];
+    [sidebarTitle addGestureRecognizer:sidebarTitleTap];
+    UIButton *headerAddButton = [self tx_sidebarCircleButtonWithSymbol:@"plus" action:@selector(onNewSession)];
+    headerAddButton.accessibilityLabel = @"New window";
+    headerAddButton.accessibilityHint = @"Opens a new terminal window.";
+    [_sidebarView addSubview:headerAddButton];
+    UIButton *headerCloseButton = [self tx_sidebarCircleButtonWithSymbol:@"chevron.right.2" action:@selector(onSidebarCollapse)];
+    headerCloseButton.accessibilityLabel = @"Hide sidebar";
+    headerCloseButton.accessibilityHint = @"Closes the sidebar.";
+    [_sidebarView addSubview:headerCloseButton];
+    // The sidebar's content: no banner, no nav rows, no section
+    // header — the window list is the whole sidebar. The scroll
+    // view holds one stack, the session stack, and the bottom
+    // controls float over the blur at the panel's foot.
     UIScrollView *sidebarScroll = [[UIScrollView alloc] init];
     sidebarScroll.translatesAutoresizingMaskIntoConstraints = NO;
     // No automatic inset adjustment: the scroll view's frame is
-    // already pinned between the profile row and the bottom bar
-    // (both safe-area aware), so the safe area must not also be
-    // added as a content inset — when the sidebar opens as the
-    // keyboard dismisses, the safe area is in flux, and an
-    // adjusted inset can park the list on empty space instead of
-    // the banner at the top.
+    // already pinned between the header and the bottom controls,
+    // so the safe area must not also be added as a content inset
+    // — when the sidebar opens as the keyboard dismisses, the
+    // safe area is in flux, and an adjusted inset can park the
+    // list on empty space instead of the top.
     sidebarScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [_sidebarView addSubview:sidebarScroll];
     _sidebarScrollView = sidebarScroll;
-    _sidebarSessionStack = [[UIStackView alloc] init];
-    _sidebarSessionStack.axis = UILayoutConstraintAxisVertical;
-    _sidebarSessionStack.spacing = 6;
-    _sidebarSessionStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebarScroll addSubview:_sidebarSessionStack];
-
-    // Bottom bar: the gear (Settings) and the files button (the
-    // TermX folder in Files).
-    UIView *bottomBar = [[UIView alloc] init];
-    bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sidebarView addSubview:bottomBar];
-    _sidebarBottomBar = bottomBar;
-    UIButton *gearButton = [self tx_sidebarCircleButtonWithSymbol:@"gearshape" action:@selector(onOpenSettings)];
-    gearButton.accessibilityLabel = @"Settings";
-    gearButton.accessibilityHint = @"Opens Settings.";
-    [bottomBar addSubview:gearButton];
-    UIButton *filesButton = [self tx_sidebarCircleButtonWithSymbol:@"folder" action:@selector(onOpenFiles)];
-    filesButton.accessibilityLabel = @"Files";
-    filesButton.accessibilityHint = @"Opens the TermX folder in Files.";
-    [bottomBar addSubview:filesButton];
-
-    // The bottom bar sits 12 pt above the home indicator, anchored
-    // to the sidebar's own bottom edge — not to the safe area.
-    // The safe area can still be raised by the keyboard height when
-    // the sidebar opens (the keyboard is dismissing under it), and
-    // a safe-area anchor then parks the bar ~300 pt too high, in
-    // the middle of the panel. The home indicator is 34 pt on
-    // this device class, so -46 lands the bar in the same place
-    // as the safe-area anchor when the safe area is correct.
-    _sidebarBottomBarBottomConstraint = [bottomBar.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor constant:-46];
-    // The sidebar content scrolls as one list: the profile row is
-    // fixed at the top and the bottom bar fixed at the bottom, but
-    // the banner, the nav rows, the Windows header and the window
-    // cards all live inside the scroll view's content stack. In
-    // compact height (landscape, ~430 pt tall) the fixed stack
-    // used to be ~428 pt plus the 64 pt bottom bar, squeezing the
-    // window list to zero height; now the banner and nav rows
-    // scroll with the list instead of fighting it for space.
     UIStackView *sidebarContentStack = [[UIStackView alloc] init];
     sidebarContentStack.axis = UILayoutConstraintAxisVertical;
-    sidebarContentStack.spacing = 8;
+    sidebarContentStack.spacing = 4;
     sidebarContentStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebarScroll addSubview:sidebarContentStack];
     _sidebarContentStack = sidebarContentStack;
-    // Re-parenting: these were added to _sidebarView above;
-    // adding them as arranged subviews moves them into the stack.
-    [sidebarContentStack addArrangedSubview:banner];
-    [sidebarContentStack addArrangedSubview:newWindowRow];
-    [sidebarContentStack addArrangedSubview:filesRow];
-    [sidebarContentStack addArrangedSubview:localhostRow];
-    [sidebarContentStack addArrangedSubview:startupRow];
-    [sidebarContentStack addArrangedSubview:windowsHeader];
+    _sidebarSessionStack = [[UIStackView alloc] init];
+    _sidebarSessionStack.axis = UILayoutConstraintAxisVertical;
+    _sidebarSessionStack.spacing = 4;
+    _sidebarSessionStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebarContentStack addArrangedSubview:_sidebarSessionStack];
-    [sidebarContentStack setCustomSpacing:20 afterView:banner];
-    [sidebarContentStack setCustomSpacing:24 afterView:startupRow];
-    [sidebarContentStack setCustomSpacing:8 afterView:windowsHeader];
-    _bannerHeightConstraint = [banner.heightAnchor constraintGreaterThanOrEqualToConstant:92];
-    _bannerHeightConstraint.active = YES;
-    _bannerZeroHeightConstraint = [banner.heightAnchor constraintEqualToConstant:0];
+
+    // Bottom controls, floating over the blur at the panel's foot:
+    // a gear for Settings and a Files row (folder icon + "Files")
+    // that opens the TermX folder. The + for a new window is in
+    // the header, so there is exactly one new-window action.
+    UIView *bottomControls = [[UIView alloc] init];
+    bottomControls.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sidebarView addSubview:bottomControls];
+    _sidebarBottomBar = bottomControls;
+    UIButton *gearButton = [self tx_sidebarCircleButtonWithSymbol:@"gearshape" action:@selector(onOpenSettings)];
+    gearButton.accessibilityLabel = @"Settings";
+    gearButton.accessibilityHint = @"Opens Settings.";
+    [bottomControls addSubview:gearButton];
+    // Files: a dark glass pill with a folder icon and a "Files"
+    // label. It opens the TermX folder in Files.
+    UIButton *filesButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    filesButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    filesButton.layer.cornerRadius = 26;
+    filesButton.clipsToBounds = YES;
+    filesButton.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageView *filesIcon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"folder" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIFontWeightMedium]]];
+    filesIcon.tintColor = TXThemeSecondaryTextColor();
+    filesIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    filesIcon.contentMode = UIViewContentModeScaleAspectFit;
+    filesIcon.userInteractionEnabled = NO;
+    [filesButton addSubview:filesIcon];
+    UILabel *filesLabel = [[UILabel alloc] init];
+    filesLabel.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize];
+    filesLabel.adjustsFontForContentSizeCategory = YES;
+    filesLabel.textColor = [UIColor whiteColor];
+    filesLabel.text = @"Files";
+    filesLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    filesLabel.userInteractionEnabled = NO;
+    [filesButton addSubview:filesLabel];
+    [filesButton addTarget:self action:@selector(onOpenFiles) forControlEvents:UIControlEventTouchUpInside];
+    filesButton.accessibilityLabel = @"Files";
+    filesButton.accessibilityHint = @"Opens the TermX folder in Files.";
+    [bottomControls addSubview:filesButton];
     [NSLayoutConstraint activateConstraints:@[
-        [profileButton.leadingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.leadingAnchor constant:20],
-        [profileButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [profileButton.heightAnchor constraintGreaterThanOrEqualToConstant:56],
-        [profileButton.trailingAnchor constraintEqualToAnchor:profileChevron.trailingAnchor],
-        [avatarCircle.leadingAnchor constraintEqualToAnchor:profileButton.leadingAnchor],
-        [avatarCircle.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
-        [avatarCircle.widthAnchor constraintEqualToConstant:44],
-        [avatarCircle.heightAnchor constraintEqualToConstant:44],
-        [avatarIcon.centerXAnchor constraintEqualToAnchor:avatarCircle.centerXAnchor],
-        [avatarIcon.centerYAnchor constraintEqualToAnchor:avatarCircle.centerYAnchor],
-        [avatarIcon.widthAnchor constraintEqualToConstant:24],
-        [avatarIcon.heightAnchor constraintEqualToConstant:24],
-        [profileName.leadingAnchor constraintEqualToAnchor:avatarCircle.trailingAnchor constant:12],
-        [profileName.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
-        [profileChevron.leadingAnchor constraintEqualToAnchor:profileName.trailingAnchor constant:6],
-        [profileChevron.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
-        [profileChevron.widthAnchor constraintEqualToConstant:16],
-        [profileChevron.heightAnchor constraintEqualToConstant:16],
-        [profileButton.trailingAnchor constraintLessThanOrEqualToAnchor:collapseButton.leadingAnchor constant:-8],
-        [collapseButton.trailingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.trailingAnchor constant:-20],
-        [collapseButton.centerYAnchor constraintEqualToAnchor:profileButton.centerYAnchor],
-        [bannerGradient.topAnchor constraintEqualToAnchor:banner.topAnchor],
-        [bannerGradient.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor],
-        [bannerGradient.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
-        [bannerGradient.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor],
-        [bannerIcon.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:20],
-        [bannerIcon.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
-        [bannerIcon.widthAnchor constraintEqualToConstant:30],
-        [bannerIcon.heightAnchor constraintEqualToConstant:30],
-        [bannerTitle.leadingAnchor constraintEqualToAnchor:bannerIcon.trailingAnchor constant:12],
-        [bannerTitle.topAnchor constraintEqualToAnchor:banner.topAnchor constant:20],
-        [bannerTitle.trailingAnchor constraintLessThanOrEqualToAnchor:bannerButton.leadingAnchor constant:-8],
-        [bannerSubtitle.leadingAnchor constraintEqualToAnchor:bannerTitle.leadingAnchor],
-        [bannerSubtitle.topAnchor constraintEqualToAnchor:bannerTitle.bottomAnchor constant:4],
-        [bannerSubtitle.trailingAnchor constraintLessThanOrEqualToAnchor:bannerButton.leadingAnchor constant:-8],
-        [bannerSubtitle.bottomAnchor constraintLessThanOrEqualToAnchor:banner.bottomAnchor constant:-16],
-        [bannerButton.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-16],
-        [bannerButton.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
-        [bannerButton.heightAnchor constraintEqualToConstant:44],
-        [bannerButton.widthAnchor constraintEqualToConstant:72],
-        [sidebarScroll.topAnchor constraintEqualToAnchor:profileButton.bottomAnchor constant:8],
+        [filesIcon.leadingAnchor constraintEqualToAnchor:filesButton.leadingAnchor constant:14],
+        [filesIcon.centerYAnchor constraintEqualToAnchor:filesButton.centerYAnchor],
+        [filesIcon.widthAnchor constraintEqualToConstant:18],
+        [filesIcon.heightAnchor constraintEqualToConstant:18],
+        [filesLabel.leadingAnchor constraintEqualToAnchor:filesIcon.trailingAnchor constant:8],
+        [filesLabel.trailingAnchor constraintEqualToAnchor:filesButton.trailingAnchor constant:-12],
+        [filesLabel.centerYAnchor constraintEqualToAnchor:filesButton.centerYAnchor],
+    ]];
+
+    // The bottom controls sit 12 pt above the home indicator,
+    // anchored to the sidebar's own bottom edge — not to the safe
+    // area. The safe area can still be raised by the keyboard
+    // height when the sidebar opens (the keyboard is dismissing
+    // under it), and a safe-area anchor then parks the controls
+    // ~300 pt too high, in the middle of the panel. The home
+    // indicator is 34 pt on this device class, so -46 lands the
+    // controls in the same place as the safe-area anchor when
+    // the safe area is correct.
+    _sidebarBottomBarBottomConstraint = [bottomControls.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor constant:-46];
+    [NSLayoutConstraint activateConstraints:@[
+        [sidebarTitle.leadingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.leadingAnchor constant:20],
+        [sidebarTitle.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [sidebarTitle.heightAnchor constraintGreaterThanOrEqualToConstant:56],
+        [sidebarTitle.trailingAnchor constraintLessThanOrEqualToAnchor:headerAddButton.leadingAnchor constant:-8],
+        [headerAddButton.trailingAnchor constraintEqualToAnchor:headerCloseButton.leadingAnchor constant:-8],
+        [headerAddButton.centerYAnchor constraintEqualToAnchor:sidebarTitle.centerYAnchor],
+        [headerCloseButton.trailingAnchor constraintEqualToAnchor:_sidebarView.safeAreaLayoutGuide.trailingAnchor constant:-20],
+        [headerCloseButton.centerYAnchor constraintEqualToAnchor:sidebarTitle.centerYAnchor],
+        [sidebarScroll.topAnchor constraintEqualToAnchor:sidebarTitle.bottomAnchor constant:8],
         [sidebarScroll.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor],
         [sidebarScroll.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
-        [sidebarScroll.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor constant:-8],
-        [sidebarContentStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:16],
-        [sidebarContentStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [sidebarScroll.bottomAnchor constraintEqualToAnchor:bottomControls.topAnchor constant:-8],
+        [sidebarContentStack.leadingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.leadingAnchor constant:12],
+        [sidebarContentStack.trailingAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.trailingAnchor constant:-12],
         [sidebarContentStack.topAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.topAnchor constant:8],
         [sidebarContentStack.bottomAnchor constraintEqualToAnchor:sidebarScroll.contentLayoutGuide.bottomAnchor constant:-8],
-        [sidebarContentStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-32],
-        [bottomBar.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
-        [bottomBar.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
-        // Exact height, not >=: the bar's top is the scroll view's
-        // bottom, and the bar holds only centered 44 pt buttons,
-        // which pin neither its top nor its bottom. With only a
-        // >= height the bar's height is ambiguous, and the solver
-        // resolved it by stretching the bar to 747 pt and collapsing
-        // the scroll view to 0 — the whole middle rendered empty
-        // while the content (contentSize 510) existed. A fixed 64
-        // pins the bar's top at 822, the scroll view at 683 tall,
-        // and the buttons at 854.
-        [bottomBar.heightAnchor constraintEqualToConstant:64],
+        [sidebarContentStack.widthAnchor constraintEqualToAnchor:sidebarScroll.frameLayoutGuide.widthAnchor constant:-24],
+        [bottomControls.leadingAnchor constraintEqualToAnchor:_sidebarView.leadingAnchor constant:16],
+        [bottomControls.trailingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor constant:-16],
+        [bottomControls.heightAnchor constraintEqualToConstant:56],
         _sidebarBottomBarBottomConstraint,
-        [gearButton.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
-        [gearButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
-        [filesButton.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
-        [filesButton.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [gearButton.leadingAnchor constraintEqualToAnchor:bottomControls.leadingAnchor],
+        [gearButton.centerYAnchor constraintEqualToAnchor:bottomControls.centerYAnchor],
+        [gearButton.widthAnchor constraintEqualToConstant:44],
+        [gearButton.heightAnchor constraintEqualToConstant:44],
+        [filesButton.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:8],
+        [filesButton.trailingAnchor constraintEqualToAnchor:bottomControls.trailingAnchor],
+        [filesButton.centerYAnchor constraintEqualToAnchor:bottomControls.centerYAnchor],
+        [filesButton.heightAnchor constraintEqualToConstant:52],
     ]];
 
     // Swipe in from the left edge to open the sidebar, the way the
@@ -1290,7 +1193,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // Contrast treatment, from the live settings.
     [self tx_applyThemeToChrome];
     [self tx_applyAccessibilityDisplaySettings];
-    [self tx_updateSidebarCompactLayout];
+    [self tx_updateSidebarBackgroundMask];
 
     [self termXEngineDidChangeState:_engine.state status:_engine.statusText];
 }
@@ -1440,6 +1343,79 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
                 NSStringFromCGRect(_sidebarSessionStack.frame),
                 (unsigned long)_sidebarSessionStack.arrangedSubviews.count,
                 (unsigned long)_sessionManager.sessions.count);
+}
+
+// The panel's edge fade: a horizontal gradient mask on the
+// background view, opaque for the first nine tenths of the panel
+// and transparent at the right edge, so the panel melts into the
+// blurred terminal. The mask's frame tracks the background view's
+// bounds; called on setup and on every layout (rotation changes
+// the panel's width).
+- (void)tx_updateSidebarBackgroundMask {
+    UIView *bg = _sidebarBackgroundView;
+    if (!bg) return;
+    CAGradientLayer *mask = (CAGradientLayer *)bg.layer.mask;
+    if (![mask isKindOfClass:[CAGradientLayer class]]) {
+        mask = [CAGradientLayer layer];
+        mask.startPoint = CGPointMake(0, 0.5);
+        mask.endPoint = CGPointMake(1, 0.5);
+        mask.colors = @[(id)[UIColor blackColor].CGColor,
+                        (id)[UIColor blackColor].CGColor,
+                        (id)[UIColor clearColor].CGColor];
+        mask.locations = @[@0.0, @0.90, @1.0];
+        bg.layer.mask = mask;
+    }
+    mask.frame = bg.bounds;
+}
+
+// The blurred terminal behind the panel: snapshot the terminal
+// and blur it with Core Image. A UIVisualEffectView does not
+// reliably blur the Ghostty Metal layer, so the pixels are
+// captured and blurred instead. Returns nil when the snapshot
+// has no bright content (the Metal layer did not render into
+// it) — the caller then shows only the dim, not a black card.
+- (UIImage *)tx_sidebarBlurredSnapshot {
+    CGSize size = self.view.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return nil;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *snapshot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [self.view drawViewHierarchyInRect:CGRectMake(0, 0, size.width, size.height) afterScreenUpdates:YES];
+    }];
+    CGImageRef cg = snapshot.CGImage;
+    if (!cg) return nil;
+    // If the Metal layer did not render, the snapshot is solid
+    // black. Sample it at 64x64; any pixel brighter than 0.25
+    // means the terminal text is in the image.
+    size_t w = 64, h = 64;
+    uint8_t *pixels = calloc(w * h * 4, 1);
+    if (!pixels) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef sample = CGBitmapContextCreate(pixels, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast);
+    BOOL hasContent = NO;
+    if (sample) {
+        CGContextDrawImage(sample, CGRectMake(0, 0, w, h), cg);
+        for (size_t i = 0; i < w * h; i++) {
+            if (pixels[i * 4] > 64 || pixels[i * 4 + 1] > 64 || pixels[i * 4 + 2] > 64) { hasContent = YES; break; }
+        }
+        CGContextRelease(sample);
+    }
+    CGColorSpaceRelease(cs);
+    free(pixels);
+    if (!hasContent) return nil;
+    // Downscale to a quarter, blur, and let the image view
+    // upscale it — faster, and the upscale adds softness.
+    CIImage *input = [CIImage imageWithCGImage:cg];
+    CIImage *small = [input imageByApplyingTransform:CGAffineTransformMakeScale(0.25, 0.25)];
+    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [blur setValue:small forKey:kCIInputImageKey];
+    [blur setValue:@(20) forKey:kCIInputRadiusKey];
+    CIImage *out = [blur.outputImage imageByCroppingToRect:small.extent];
+    CIContext *ci = [CIContext contextWithOptions:nil];
+    CGImageRef outCG = [ci createCGImage:out fromRect:out.extent];
+    if (!outCG) return nil;
+    UIImage *blurred = [UIImage imageWithCGImage:outCG];
+    CGImageRelease(outCG);
+    return blurred;
 }
 
 // Edge fade hierarchy/visibility diagnostic: the strips are
@@ -2041,39 +2017,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // A sidebar nav row: a big gray icon and a big white label, the
 // Grok Automations/Projects rows' shape. The whole row is the
 // button, so the tap target is the full width.
-- (UIButton *)tx_sidebarNavRowWithSymbol:(NSString *)symbol title:(NSString *)title action:(SEL)action {
-    UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    row.accessibilityLabel = title;
-    UIImageView *icon = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:symbol withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightRegular]]];
-    icon.tintColor = [UIColor colorWithWhite:0.6 alpha:1.0];
-    icon.translatesAutoresizingMaskIntoConstraints = NO;
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    [row addSubview:icon];
-    UILabel *label = [[UILabel alloc] init];
-    label.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2].pointSize weight:UIFontWeightRegular];
-    label.adjustsFontForContentSizeCategory = YES;
-    label.numberOfLines = 0;
-    label.textColor = [UIColor whiteColor];
-    label.text = title;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:label];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintGreaterThanOrEqualToConstant:56],
-        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
-        [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [icon.widthAnchor constraintEqualToConstant:28],
-        [icon.heightAnchor constraintEqualToConstant:28],
-        [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [label.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
-    ]];
-    return row;
-}
-
 // Haptics for the chrome only (top buttons, sidebar, Settings): one
 // short tap per interaction, never a buzz. Typing and the key row
 // are untouched. Light for plain button taps, selection for a state
@@ -2106,14 +2049,32 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)setSidebarVisible:(BOOL)visible animated:(BOOL)animated {
     if (visible == _sidebarVisible) return;
     _sidebarVisible = visible;
-    // The sidebar is a full-screen opaque panel: pause Ghostty's
-    // frame tick while it covers the terminal, resume on close.
+    // The panel covers the terminal: pause Ghostty's frame tick
+    // while it is open, resume on close.
     [_output setCovered:visible];
     if (visible) {
-        // The keyboard would cover the sidebar's bottom bar; dismiss
-        // it while the sidebar is open.
+        // The keyboard would cover the sidebar's bottom controls;
+        // dismiss it while the sidebar is open.
         [self.view endEditing:YES];
-        // Latched modifiers hide behind the full-screen sidebar:
+        // The terminal behind the panel: blur it and dim it, the
+        // Muse effect. The blur is a snapshot taken now, while
+        // the panel is still off-screen, so the snapshot is the
+        // terminal alone. Under Reduce Transparency there is no
+        // blur, only the dim. If the snapshot has no bright
+        // content the Metal layer did not render into it, and
+        // the blur image stays hidden — a solid black card would
+        // hide the terminal instead of blurring it.
+        UIImage *blurred = nil;
+        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+            blurred = [self tx_sidebarBlurredSnapshot];
+        }
+        _sidebarBlurImageView.image = blurred;
+        _sidebarBlurImageView.hidden = (blurred == nil);
+        _sidebarBlurImageView.alpha = 0;
+        _sidebarDimView.hidden = NO;
+        _sidebarDimView.alpha = 0;
+        _sidebarDismissOverlay.hidden = NO;
+        // Latched modifiers hide behind the sidebar:
         // release them now, or a Ctrl latched before opening
         // silently turns the next typed letter into a control byte.
         // The arrow repeat stops too — a held arrow under the
@@ -2126,7 +2087,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         // position left over from a previous open (or an inset
         // applied while the keyboard was dismissing) can park
         // the list on empty space below the content, so the
-        // banner, the nav rows and the window cards never show.
+        // window cards never show.
         // Rebuilding here also covers a list built before the
         // first session existed.
         [self rebuildSidebarSessions];
@@ -2167,13 +2128,22 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         _sidebarBottomBarBottomConstraint.constant = -46;
         [self rebuildSidebarSessions];
     }
-    // Full width: the closed constant is the live width, not a
-    // fixed 300, so the panel is fully off-screen at any size.
-    CGFloat sidebarWidth = self.view.bounds.size.width;
-    if (sidebarWidth <= 0) sidebarWidth = 430;
+    // Partial width: the closed constant is the live panel width
+    // (72% of the screen), not a fixed 300, so the panel is fully
+    // off-screen at any size.
+    CGFloat sidebarWidth = self.view.bounds.size.width * kTXSidebarWidthFraction;
+    if (sidebarWidth <= 0) sidebarWidth = 310;
     _sidebarLeadingConstraint.constant = visible ? 0 : -sidebarWidth;
     void (^animations)(void) = ^{
         [self.view layoutIfNeeded];
+        // The blur and the dim fade in with the slide; the top
+        // floating buttons fade out — they would sit in the
+        // peeking strip and duplicate the header + and >>.
+        // On close it all reverses.
+        _sidebarBlurImageView.alpha = visible ? 1 : 0;
+        _sidebarDimView.alpha = visible ? 1 : 0;
+        _panelButton.alpha = visible ? 0 : 1;
+        _addButton.alpha = visible ? 0 : 1;
     };
     void (^completion)(BOOL) = ^(BOOL finished) {
         (void)finished;
@@ -2185,15 +2155,19 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             [self tx_logSidebarState:@"open-settled"];
         }
         if (!visible) {
-            // Back to typing: refocus the keyboard once the
-            // sidebar is gone.
+            // The blur and the dim are hidden once faded out, so
+            // they never sit over the terminal. Back to typing:
+            // refocus the keyboard once the sidebar is gone.
+            _sidebarBlurImageView.hidden = YES;
+            _sidebarDimView.hidden = YES;
+            _sidebarDismissOverlay.hidden = YES;
             [self->_input becomeFirstResponder];
         }
         // VoiceOver: announce the layout change, focused on the
         // first sidebar element when opening, the Sessions button
         // when closing.
         UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,
-            visible ? (id)self->_sidebarProfileButton : (id)self->_panelButton);
+            visible ? (id)self->_sidebarTitleLabel : (id)self->_panelButton);
     };
     // Reduce Motion: open instantly, no 0.5 s spring. Damping 1.0,
     // not 0.8: a sidebar slide is not momentum-driven, so a
@@ -2208,7 +2182,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
 }
 
-// The >> collapse button in the profile row: closes the sidebar.
+// The >> close button in the header: closes the sidebar.
 - (void)onSidebarCollapse {
     [self chromeSelectionHaptic];
     [self setSidebarVisible:NO animated:YES];
@@ -2259,51 +2233,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
 }
 
-// The profile row: opens About, the guest's identity screen.
-- (void)onSidebarProfile {
-    [self chromeLightHaptic];
-    [self tx_presentSidebarDetail:[[TXAboutViewController alloc] init]];
-}
-
-// The Startup nav row: the visible way back to the startup
-// screen. The downward swipe from the top strip stays as the
-// shortcut.
-- (void)onOpenStartup {
-    [self chromeLightHaptic];
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-// Present a sidebar destination (About, engine log, Localhost)
-// full-screen in a navigation controller with a Done button, the
-// startup screen's pattern. The sidebar closes underneath it.
-- (void)tx_presentSidebarDetail:(UIViewController *)vc {
-    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                                                        target:self
-                                                                                        action:@selector(tx_dismissSidebarDetail)];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    nav.modalPresentationStyle = UIModalPresentationFullScreen;
-    [self setSidebarVisible:NO animated:NO];
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)tx_dismissSidebarDetail {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-// The banner's Log button: the engine log (engine.log, then the
-// guest console), live.
-- (void)onOpenEngineLog {
-    [self chromeLightHaptic];
-    [self tx_presentSidebarDetail:[[TXLogViewController alloc] init]];
-}
-
-// The Localhost nav row: the guest's 127.0.0.1 services, in table
-// form (the same source as the About Localhost card).
-- (void)onOpenLocalhost {
-    [self chromeLightHaptic];
-    [self tx_presentSidebarDetail:[[TXLocalhostDetailViewController alloc] init]];
-}
-
 - (void)onSidebarEdgePan:(UIScreenEdgePanGestureRecognizer *)pan {
     // Open as soon as the edge swipe is recognised (Began), not
     // when the finger lifts: the sidebar starts opening under the
@@ -2337,42 +2266,37 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         BOOL selected = (i == _sessionManager.currentIndex);
         UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        // Selected card: a stronger fill (white 0.22, not 0.11)
-        // plus a teal leading indicator. The 0.11 fill was 1.23:1
-        // against the black sidebar, and Semibold vs Regular was
-        // the only other cue.
+        // Swipterm's row: one line — a terminal glyph, the display
+        // name, an X. No subtitle, no indicator; the selected row
+        // is a stronger fill (white 0.22, not 0.11) and a semibold
+        // name. The 0.11 fill was 1.23:1 against the black panel,
+        // and Semibold vs Regular was the only other cue.
         card.backgroundColor = selected
             ? [UIColor colorWithWhite:0.22 alpha:1.0]
             : [UIColor clearColor];
-        card.layer.cornerRadius = 16;
+        card.layer.cornerRadius = 12;
         card.clipsToBounds = YES;
         card.tag = (NSInteger)i;
         [card addTarget:self action:@selector(onSelectSession:) forControlEvents:UIControlEventTouchUpInside];
-        // VoiceOver reads the tmux name too: the sublabel below
-        // was never read.
+        // VoiceOver reads the tmux name too: there is no sublabel
+        // any more.
         card.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", session.displayName, session.tmuxName];
         card.accessibilityHint = @"Switches to this terminal window.";
-        UIView *selectedIndicator = [[UIView alloc] init];
-        selectedIndicator.backgroundColor = TXThemeAccentColor();
-        selectedIndicator.translatesAutoresizingMaskIntoConstraints = NO;
-        selectedIndicator.hidden = !selected;
-        [card addSubview:selectedIndicator];
+        UIImageView *glyph = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:@"terminal" withConfiguration:
+                [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIFontWeightMedium]]];
+        glyph.tintColor = selected ? [UIColor whiteColor] : TXThemeSecondaryTextColor();
+        glyph.translatesAutoresizingMaskIntoConstraints = NO;
+        glyph.contentMode = UIViewContentModeScaleAspectFit;
+        [card addSubview:glyph];
         UILabel *name = [[UILabel alloc] init];
         name.font = [UIFont systemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline].pointSize weight:selected ? UIFontWeightSemibold : UIFontWeightRegular];
         name.adjustsFontForContentSizeCategory = YES;
-        name.numberOfLines = 2;
+        name.numberOfLines = 1;
         name.textColor = [UIColor whiteColor];
         name.text = session.displayName;
         name.translatesAutoresizingMaskIntoConstraints = NO;
         [card addSubview:name];
-        UILabel *detail = [[UILabel alloc] init];
-        detail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-        detail.adjustsFontForContentSizeCategory = YES;
-        detail.numberOfLines = 2;
-        detail.textColor = TXThemeSecondaryTextColor();
-        detail.text = session.tmuxName;
-        detail.translatesAutoresizingMaskIntoConstraints = NO;
-        [card addSubview:detail];
         UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
         [closeButton setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:
@@ -2387,19 +2311,15 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         closeButton.hidden = (sessions.count <= 1);
         [card addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [card.heightAnchor constraintGreaterThanOrEqualToConstant:68],
-            [selectedIndicator.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-            [selectedIndicator.widthAnchor constraintEqualToConstant:4],
-            [selectedIndicator.topAnchor constraintEqualToAnchor:card.topAnchor],
-            [selectedIndicator.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
-            [name.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-            [name.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+            [card.heightAnchor constraintGreaterThanOrEqualToConstant:56],
+            [glyph.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+            [glyph.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+            [glyph.widthAnchor constraintEqualToConstant:20],
+            [glyph.heightAnchor constraintEqualToConstant:20],
+            [name.leadingAnchor constraintEqualToAnchor:glyph.trailingAnchor constant:10],
+            [name.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
             [name.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
-            [detail.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-            [detail.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:2],
-            [detail.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-4],
-            [detail.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-12],
-            [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8],
+            [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-6],
             [closeButton.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
             // 44 pt hit target, the HIG minimum; the glyph stays 13 pt.
             [closeButton.widthAnchor constraintEqualToConstant:44],
@@ -2433,6 +2353,26 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (started && _sidebarVisible) [self setSidebarVisible:NO animated:YES];
 }
 
+// The header title opens About, the way the old profile row did:
+// About as the root of a full-screen nav controller, with a Done
+// button (the Startup screen's aboutTapped pattern — About has
+// no Done of its own, it is always pushed).
+- (void)onSidebarTitle {
+    [self chromeLightHaptic];
+    TXAboutViewController *about = [[TXAboutViewController alloc] init];
+    about.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self action:@selector(onAboutDoneTapped)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:about];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self setSidebarVisible:NO animated:NO];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)onAboutDoneTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 // Settings, Swipterm's style: a grouped table in a navigation
 // controller, presented modally. The terminal's Ghostty view goes
 // with it so the font-size stepper can set the live size.
@@ -2440,6 +2380,22 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self chromeLightHaptic];
     TXSettingsViewController *settings = [[TXSettingsViewController alloc] init];
     settings.terminalOutput = _output;
+    // The sidebar's Startup and Files rows live in Settings now:
+    // Startup returns to the startup screen (the terminal is
+    // dismissed), Files opens the TermX folder. Settings
+    // dismisses its own navigation controller first, then calls
+    // the handler, so the handler only does its own step.
+    __weak typeof(self) weakSelf = self;
+    settings.returnToStartupHandler = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf dismissViewControllerAnimated:YES completion:nil];
+    };
+    settings.openFilesHandler = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf onOpenFiles];
+    };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [self setSidebarVisible:NO animated:NO];
@@ -2660,15 +2616,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // leaving more of the window list visible. The banner and nav rows
 // already scroll with the list (see viewDidLoad), so this is extra
 // room, not the fix itself.
-- (void)tx_updateSidebarCompactLayout {
-    if (!_bannerHeightConstraint || !_bannerZeroHeightConstraint) return;
-    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
-    _bannerHeightConstraint.active = !compact;
-    _bannerZeroHeightConstraint.active = compact;
-    UIView *banner = (UIView *)_bannerHeightConstraint.firstItem;
-    banner.hidden = compact;
-}
-
 // The terminal's VoiceOver value: the visible screen's last eight
 // non-empty lines (the prompt line and the most recent output).
 // Coalesced to at most one update per 0.3 s — output arrives in
@@ -3397,19 +3344,18 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         _output.surfaceBottomInset = inset;
     }
     if (!_sidebarVisible && _sidebarLeadingConstraint) {
-        CGFloat sidebarWidth = self.view.bounds.size.width;
+        CGFloat sidebarWidth = self.view.bounds.size.width * kTXSidebarWidthFraction;
         if (sidebarWidth > 0) _sidebarLeadingConstraint.constant = -sidebarWidth;
     }
     // A size change is a rotation: re-home the boot prompt row if
     // no user input has happened yet (see
-    // tx_repositionBootPromptIfNeeded), and collapse the sidebar
-    // banner in compact height.
+    // tx_repositionBootPromptIfNeeded).
     CGSize size = self.view.bounds.size;
     if (_lastLayoutSize.width > 0 && !CGSizeEqualToSize(size, _lastLayoutSize)) {
         [self tx_repositionBootPromptIfNeeded];
     }
     _lastLayoutSize = size;
-    [self tx_updateSidebarCompactLayout];
+    [self tx_updateSidebarBackgroundMask];
     // The surface is sized on layout: feed any live output the
     // controller held while it was unsized (see
     // kernEngineDidReceiveConsoleOutput:).
@@ -3588,7 +3534,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range
     replacementString:(NSString *)string {
-    (void)textField;
     if (![self tx_engineAcceptsInput]) {
         [self tx_showInputDroppedFeedback];
         return NO;
