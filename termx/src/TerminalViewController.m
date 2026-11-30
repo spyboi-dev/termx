@@ -69,6 +69,8 @@ static const CGFloat kTXSidebarWidthFraction = 0.72;
 - (void)tx_logSidebarState:(NSString *)label;
 - (void)tx_updateSidebarBackgroundMask;
 - (UIImage *)tx_sidebarBlurredSnapshot;
+- (UIImage *)tx_sidebarBlurredTerminalTextImage;
+- (UIImage *)tx_blurredImageFromImage:(UIImage *)image;
 - (BOOL)tx_hapticsEnabled;
 - (void)tx_repositionBootPromptIfNeeded;
 @end
@@ -928,10 +930,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [self.view addSubview:_sidebarView];
     // The blur and the dim sit behind the panel: the terminal,
     // blurred and dimmed, is what the panel melts into. The blur
-    // is a snapshot, not a UIVisualEffectView — a live blur does
-    // not capture the Ghostty Metal layer, so it never showed.
-    // Both start hidden; setSidebarVisible fills and fades them
-    // in when the sidebar opens.
+    // is the terminal's own text, rendered and blurred — a live
+    // blur does not capture the Ghostty Metal layer, and a view
+    // snapshot of it is solid black, so neither ever showed. The
+    // dim covers only the peeking strip (its leading edge follows
+    // the panel's trailing edge), so the live terminal there
+    // recedes while the blurred text behind the panel stays as
+    // bright as possible. Both start hidden; setSidebarVisible
+    // fills and fades them in when the sidebar opens.
     UIImageView *blurImageView = [[UIImageView alloc] init];
     blurImageView.contentMode = UIViewContentModeScaleToFill;
     blurImageView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -939,7 +945,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [self.view insertSubview:blurImageView belowSubview:_sidebarView];
     _sidebarBlurImageView = blurImageView;
     UIView *dimView = [[UIView alloc] init];
-    dimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    dimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.30];
     dimView.translatesAutoresizingMaskIntoConstraints = NO;
     dimView.hidden = YES;
     [self.view insertSubview:dimView belowSubview:_sidebarView];
@@ -951,18 +957,21 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [blurImageView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [dimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [dimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [dimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [dimView.leadingAnchor constraintEqualToAnchor:_sidebarView.trailingAnchor],
         [dimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];
-    // The panel's own background: solid black, with a gradient
-    // mask that fades it out over the last tenth of its width, so
-    // the panel melts into the blurred terminal instead of ending
-    // in a hard line. The mask's frame is kept in sync with the
-    // panel in viewDidLayoutSubviews. The content sits on top of
-    // this view, so only the background fades — the title, the >>
+    // The panel's own background: black at 0.60, not opaque, so
+    // the blurred terminal text behind it shows through and the
+    // panel reads as frosted glass over the terminal instead of
+    // a flat black void. A gradient mask fades it out over the
+    // last three tenths of its width, so the panel melts into
+    // the blurred terminal instead of ending in a hard line. The
+    // mask's frame is kept in sync with the panel in
+    // viewDidLayoutSubviews. The content sits on top of this
+    // view, so only the background fades — the title, the >>
     // and the cards stay fully legible.
     UIView *sidebarBackground = [[UIView alloc] init];
-    sidebarBackground.backgroundColor = [UIColor blackColor];
+    sidebarBackground.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.60];
     sidebarBackground.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarBackground];
     _sidebarBackgroundView = sidebarBackground;
@@ -1362,19 +1371,23 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         mask.colors = @[(id)[UIColor blackColor].CGColor,
                         (id)[UIColor blackColor].CGColor,
                         (id)[UIColor clearColor].CGColor];
-        mask.locations = @[@0.0, @0.90, @1.0];
+        mask.locations = @[@0.0, @0.70, @1.0];
         bg.layer.mask = mask;
     }
     mask.frame = bg.bounds;
 }
 
-// The blurred terminal behind the panel: snapshot the terminal
-// and blur it with Core Image. A UIVisualEffectView does not
-// reliably blur the Ghostty Metal layer, so the pixels are
-// captured and blurred instead. Returns nil when the snapshot
-// has no bright content (the Metal layer did not render into
-// it) — the caller then shows only the dim, not a black card.
+// The blurred terminal behind the panel. The terminal's own
+// text first: the Metal layer does not render into a view
+// snapshot, so a snapshot is solid black and the blur never
+// reads. The text render always has the terminal's content.
+// Falls back to the view snapshot (captures UIKit chrome —
+// status bar, key row — when the terminal is empty), and
+// returns nil when neither has content, so the caller shows
+// only the dim, not a black card.
 - (UIImage *)tx_sidebarBlurredSnapshot {
+    UIImage *textBlur = [self tx_sidebarBlurredTerminalTextImage];
+    if (textBlur) return textBlur;
     CGSize size = self.view.bounds.size;
     if (size.width <= 0 || size.height <= 0) return nil;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
@@ -1402,8 +1415,49 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     CGColorSpaceRelease(cs);
     free(pixels);
     if (!hasContent) return nil;
-    // Downscale to a quarter, blur, and let the image view
-    // upscale it — faster, and the upscale adds softness.
+    return [self tx_blurredImageFromImage:snapshot];
+}
+
+// The terminal's visible screen text, rendered and blurred.
+// The text is laid out as the terminal lays it out (one line
+// per viewport row, monospace at the terminal's font size, line
+// height 1.2x), so the blur shows the terminal's actual
+// content as soft light — the prompt and the typed lines read
+// as glowing bands behind the panel. Returns nil when the
+// screen has no text.
+- (UIImage *)tx_sidebarBlurredTerminalTextImage {
+    NSString *text = [_output visibleScreenText] ?: @"";
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    BOOL hasText = NO;
+    for (NSString *line in lines) {
+        if (line.length > 0) { hasText = YES; break; }
+    }
+    if (!hasText) return nil;
+    CGSize size = self.view.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return nil;
+    CGFloat fontSize = TXTermFontSize();
+    UIFont *font = [UIFont monospacedSystemFontOfSize:fontSize weight:UIFontWeightRegular];
+    CGFloat lineHeight = fontSize * 1.2;
+    NSDictionary *attrs = @{NSFontAttributeName: font,
+                            NSForegroundColorAttributeName: [UIColor whiteColor]};
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [[UIColor blackColor] setFill];
+        CGContextFillRect(ctx.CGContext, CGRectMake(0, 0, size.width, size.height));
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            NSString *line = lines[i];
+            if (line.length == 0) continue;
+            [line drawAtPoint:CGPointMake(0, i * lineHeight) withAttributes:attrs];
+        }
+    }];
+    return [self tx_blurredImageFromImage:image];
+}
+
+// Downscale to a quarter, blur, and let the image view upscale
+// it — faster, and the upscale adds softness.
+- (UIImage *)tx_blurredImageFromImage:(UIImage *)image {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return nil;
     CIImage *input = [CIImage imageWithCGImage:cg];
     CIImage *small = [input imageByApplyingTransform:CGAffineTransformMakeScale(0.25, 0.25)];
     CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
@@ -2057,13 +2111,15 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         // dismiss it while the sidebar is open.
         [self.view endEditing:YES];
         // The terminal behind the panel: blur it and dim it, the
-        // Muse effect. The blur is a snapshot taken now, while
-        // the panel is still off-screen, so the snapshot is the
-        // terminal alone. Under Reduce Transparency there is no
-        // blur, only the dim. If the snapshot has no bright
-        // content the Metal layer did not render into it, and
-        // the blur image stays hidden — a solid black card would
-        // hide the terminal instead of blurring it.
+        // Muse effect. The blur is the terminal's own text,
+        // rendered and blurred — a view snapshot of the Metal
+        // layer is solid black, so it never read. Taken now,
+        // while the panel is still off-screen, so the blur is
+        // the terminal alone. Under Reduce Transparency there
+        // is no blur, only the dim. If there is no text and the
+        // snapshot has no bright content, the blur image stays
+        // hidden — a solid black card would hide the terminal
+        // instead of blurring it.
         UIImage *blurred = nil;
         if (!UIAccessibilityIsReduceTransparencyEnabled()) {
             blurred = [self tx_sidebarBlurredSnapshot];
