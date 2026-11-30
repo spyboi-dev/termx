@@ -34,6 +34,7 @@
 #import "TXAboutViewController.h"
 #import "TXLocalhostDetailViewController.h"
 #import "TXLogViewController.h"
+#import "TXOpenURLSheetViewController.h"
 #import "TXSettingsViewController.h"
 #import "TXTerminalSessionManager.h"
 #import "TXTheme.h"
@@ -250,11 +251,6 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIEditMenuInteraction *_selectionMenuInteraction;
     CGPoint _selectionMenuPoint;
     BOOL _selectionDragActive;
-    // Tap-a-link: the URL the tap found under the finger, for the
-    // link menu (Open/Copy). Set by tx_showLinkMenuForURL: just
-    // before the menu is presented, read by the edit-menu delegate
-    // when the configuration's identifier is @"termx-link".
-    NSString *_linkMenuURL;
     // Edge fades (the scroll edge effect): the fade strips at
     // the top and bottom of the terminal, where scrolling text
     // disappears into the fade instead of being cut sharply.
@@ -3024,19 +3020,19 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // Tap the terminal to focus the keyboard. A tap anywhere also
 // clears a selection (and dismisses its menu), so tapping away
 // from selected text is how the selection goes away. A tap on a
-// detected link offers Open/Copy instead: Ghostty auto-detects
-// links in the output as they appear, so a pairing URL a tool
-// prints is a link the moment it is printed, and the tap probes
-// the point for one. A plain tap on non-link text never opens
-// anything, and a tap never opens a URL the user did not choose —
-// the menu opens, the user picks. A long press still selects text
-// (the tap recognizer requires the long press to fail), so the
-// two gestures never fight.
+// detected link opens Swipterm's "Open URL" bottom sheet instead:
+// Ghostty auto-detects links in the output as they appear, so a
+// pairing URL a tool prints is a link the moment it is printed,
+// and the tap probes the point for one. A plain tap on non-link
+// text never opens anything, and a tap never opens a URL the user
+// did not choose — the sheet opens, the user picks. A long press
+// still selects text (the tap recognizer requires the long press
+// to fail), so the two gestures never fight.
 - (void)onTapTerminal:(UITapGestureRecognizer *)tap {
     CGPoint point = [tap locationInView:_output];
     NSString *url = [_output linkURLAtPoint:point];
     if (url.length > 0) {
-        [self tx_showLinkMenuForURL:url atPoint:point];
+        [self tx_showOpenURLSheetForURL:url];
         return;
     }
     // No link: a plain tap. Clear the selection, dismiss the menu,
@@ -3046,7 +3042,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // (Swipterm's tap rule: the click goes to the terminal before
     // the keyboard is toggled). In the shell the mouse is not
     // captured, so no click is sent and the tap just focuses.
-    _linkMenuURL = nil;
     if ([_output isMouseCaptured]) [_output clickAtPoint:point];
     if ([_output hasSelection]) [_output clearSelection];
     [_selectionMenuInteraction dismissMenu];
@@ -3092,55 +3087,29 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [_selectionMenuInteraction presentEditMenuWithConfiguration:config];
 }
 
-// Show the link menu at the point, with Open and Copy for the URL
-// the tap found. The anchor is clamped the same way as the
-// selection menu, so it never sits under the key row, the keyboard,
-// or the status bar. The URL is kept in _linkMenuURL for the
-// edit-menu delegate, which builds the menu when the
-// configuration's identifier is @"termx-link".
-- (void)tx_showLinkMenuForURL:(NSString *)url atPoint:(CGPoint)point {
-    _linkMenuURL = [url copy];
-    CGFloat minY = self.view.safeAreaInsets.top + 8;
-    CGFloat maxY = self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 8;
-    if (_toolbar) maxY = MIN(maxY, CGRectGetMinY(_toolbar.frame) - 8);
-    point.y = MAX(minY, MIN(point.y, maxY));
-    point.x = MAX(8, MIN(point.x, self.view.bounds.size.width - 8));
-    _selectionMenuPoint = point;
-    UIEditMenuConfiguration *config = [UIEditMenuConfiguration
-        configurationWithIdentifier:@"termx-link"
-                        sourcePoint:point];
-    [_selectionMenuInteraction presentEditMenuWithConfiguration:config];
-}
-
-// The link menu: Open and Copy. Open only for http/https — a file
-// path is also a link to Ghostty's regex, and opening one in a
-// browser is meaningless, so it gets Copy only (Swipterm's
-// plain-tap carve-out). Copy is offered for any URL.
-- (UIMenu *)tx_linkMenu {
-    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
-    NSString *urlString = _linkMenuURL ?: @"";
+// Show the "Open URL" bottom sheet for the URL the tap found,
+// Swipterm's shape (TXOpenURLSheetViewController): a grabber, a bold
+// centered "Open URL" title, the URL in a rounded dark pill, an
+// "Actions" group with Open, Open in Safari and QR Code. The sheet
+// is a page sheet, so the terminal behind is dimmed. No Copy row;
+// long-press selection still provides Copy.
+- (void)tx_showOpenURLSheetForURL:(NSString *)urlString {
     NSURL *url = [NSURL URLWithString:urlString];
-    NSString *scheme = url.scheme.lowercaseString;
-    if (url && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
-        UIAction *open = [UIAction actionWithTitle:@"Open"
-                                             image:[UIImage systemImageNamed:@"safari"]
-                                        identifier:nil
-                                           handler:^(__kindof UIAction *action) {
-            (void)action;
-            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-        }];
-        [actions addObject:open];
-    }
-    UIAction *copy = [UIAction actionWithTitle:@"Copy"
-                                         image:[UIImage systemImageNamed:@"doc.on.doc"]
-                                    identifier:nil
-                                       handler:^(__kindof UIAction *action) {
-        (void)action;
-        [UIPasteboard generalPasteboard].string = urlString;
-        [self keyHaptic];
-    }];
-    [actions addObject:copy];
-    return [UIMenu menuWithChildren:actions];
+    if (!url) return;
+    TXOpenURLSheetViewController *sheet = [[TXOpenURLSheetViewController alloc] initWithURL:url];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sheet];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    // Blend the nav bar into the sheet background, so the title sits
+    // on the same dark gray as the rest of the sheet.
+    UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
+    appearance.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    appearance.shadowColor = [UIColor clearColor];
+    nav.navigationBar.standardAppearance = appearance;
+    nav.navigationBar.scrollEdgeAppearance = appearance;
+    nav.navigationBar.compactAppearance = appearance;
+    nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    [sheet tx_updateSheetDetents];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)onLongPressTerminal:(UILongPressGestureRecognizer *)press {
@@ -3255,14 +3224,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction
            menuForConfiguration:(UIEditMenuConfiguration *)configuration {
     (void)interaction;
-    // A link menu (Open/Copy for the URL the tap found), not the
-    // selection menu. The URL was kept in _linkMenuURL by
-    // tx_showLinkMenuForURL: just before presenting. The
-    // identifier is id<NSObject>, so cast it to NSString first.
-    NSString *identifier = (NSString *)configuration.identifier;
-    if ([identifier isEqualToString:@"termx-link"] && _linkMenuURL.length > 0) {
-        return [self tx_linkMenu];
-    }
+    (void)configuration;
     NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
     if ([_output hasSelection]) {
         UIAction *copy = [UIAction actionWithTitle:@"Copy"
