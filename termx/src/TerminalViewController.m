@@ -287,6 +287,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UILabel *_sidebarTitleLabel; // sidebar header title, first sidebar element for VoiceOver
     UIView *_sidebarDismissOverlay; // transparent strip over the peeking terminal, tap closes the sidebar
     UIView *_sidebarBackgroundView; // panel bg: solid black with a gradient mask fading its right edge into the blur
+    CAGradientLayer *_sidebarBackgroundGradient; // faint top-to-bottom sheen on the panel bg, so the middle is never a flat void when the blur behind it has no content
     UIImageView *_sidebarBlurImageView; // blurred snapshot of the terminal, shown behind the panel while it is open
     UIView *_sidebarDimView; // black dim over the blur, so the terminal recedes behind the panel
     BOOL _sidebarHasOpenedOnce; // card stagger runs on the first open only
@@ -975,6 +976,24 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     sidebarBackground.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarBackground];
     _sidebarBackgroundView = sidebarBackground;
+    // A faint vertical sheen on the panel itself: white 0.07 at
+    // the top fading to nothing at the bottom. The 0.60 panel
+    // only reads as frosted glass where the blur behind it has
+    // content, and the terminal's text is sparse (mostly top
+    // and right), so the panel's middle was still a flat black
+    // void on device (9d054fe). This sheen is the panel's own
+    // depth — it is there even with no terminal content behind
+    // it — and it is a sublayer of the background view, so the
+    // right-edge mask fades it out with the rest of the bg.
+    CAGradientLayer *sheen = [CAGradientLayer layer];
+    sheen.startPoint = CGPointMake(0.5, 0.0);
+    sheen.endPoint = CGPointMake(0.5, 1.0);
+    sheen.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.07].CGColor,
+                     (id)[UIColor colorWithWhite:1.0 alpha:0.02].CGColor,
+                     (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    sheen.locations = @[@0.0, @0.5, @1.0];
+    [sidebarBackground.layer addSublayer:sheen];
+    _sidebarBackgroundGradient = sheen;
     [NSLayoutConstraint activateConstraints:@[
         [sidebarBackground.topAnchor constraintEqualToAnchor:_sidebarView.topAnchor],
         [sidebarBackground.bottomAnchor constraintEqualToAnchor:_sidebarView.bottomAnchor],
@@ -1375,6 +1394,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         bg.layer.mask = mask;
     }
     mask.frame = bg.bounds;
+    // The panel sheen tracks the background's size with the mask.
+    _sidebarBackgroundGradient.frame = bg.bounds;
 }
 
 // The blurred terminal behind the panel. The terminal's own
@@ -1387,7 +1408,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 // only the dim, not a black card.
 - (UIImage *)tx_sidebarBlurredSnapshot {
     UIImage *textBlur = [self tx_sidebarBlurredTerminalTextImage];
-    if (textBlur) return textBlur;
+    if (textBlur) { TXLogEngine(@"Sidebar blur: source=text"); return textBlur; }
     CGSize size = self.view.bounds.size;
     if (size.width <= 0 || size.height <= 0) return nil;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
@@ -1414,7 +1435,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     }
     CGColorSpaceRelease(cs);
     free(pixels);
-    if (!hasContent) return nil;
+    if (!hasContent) { TXLogEngine(@"Sidebar blur: source=nil (snapshot black)"); return nil; }
+    TXLogEngine(@"Sidebar blur: source=snapshot");
     return [self tx_blurredImageFromImage:snapshot];
 }
 
@@ -1428,11 +1450,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 - (UIImage *)tx_sidebarBlurredTerminalTextImage {
     NSString *text = [_output visibleScreenText] ?: @"";
     NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    BOOL hasText = NO;
+    NSUInteger nonEmpty = 0;
     for (NSString *line in lines) {
-        if (line.length > 0) { hasText = YES; break; }
+        if (line.length > 0) nonEmpty++;
     }
-    if (!hasText) return nil;
+    if (nonEmpty == 0) return nil;
+    TXLogEngine(@"Sidebar blur: text %lu non-empty lines of %lu", (unsigned long)nonEmpty, (unsigned long)lines.count);
     CGSize size = self.view.bounds.size;
     if (size.width <= 0 || size.height <= 0) return nil;
     CGFloat fontSize = TXTermFontSize();
@@ -1453,16 +1476,27 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     return [self tx_blurredImageFromImage:image];
 }
 
-// Downscale to a quarter, blur, and let the image view upscale
-// it — faster, and the upscale adds softness.
+// Downscale to a quarter, desaturate, blur, and let the image
+// view upscale it — faster, and the upscale adds softness. The
+// blur is desaturated on purpose: it is a backdrop texture, not
+// the terminal's colors, and a teal prompt or cyan output blurred
+// at full saturation reads as a colored fog in the peek strip
+// (9d054fe on device); gray, it reads as soft text. The radius
+// is 8 at quarter scale (~32 full-res px, about one font
+// height), so the glyphs stay readable as soft text; radius 20
+// smeared them into fog.
 - (UIImage *)tx_blurredImageFromImage:(UIImage *)image {
     CGImageRef cg = image.CGImage;
     if (!cg) return nil;
     CIImage *input = [CIImage imageWithCGImage:cg];
     CIImage *small = [input imageByApplyingTransform:CGAffineTransformMakeScale(0.25, 0.25)];
+    CIFilter *gray = [CIFilter filterWithName:@"CIColorControls"];
+    [gray setValue:small forKey:kCIInputImageKey];
+    [gray setValue:@(0) forKey:kCIInputSaturationKey];
+    CIImage *graySmall = gray.outputImage;
     CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
-    [blur setValue:small forKey:kCIInputImageKey];
-    [blur setValue:@(20) forKey:kCIInputRadiusKey];
+    [blur setValue:graySmall forKey:kCIInputImageKey];
+    [blur setValue:@(8) forKey:kCIInputRadiusKey];
     CIImage *out = [blur.outputImage imageByCroppingToRect:small.extent];
     CIContext *ci = [CIContext contextWithOptions:nil];
     CGImageRef outCG = [ci createCGImage:out fromRect:out.extent];
@@ -2124,9 +2158,16 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         if (!UIAccessibilityIsReduceTransparencyEnabled()) {
             blurred = [self tx_sidebarBlurredSnapshot];
         }
+        TXLogEngine(@"Sidebar blur: reduceTransparency=%d blurred=%@", UIAccessibilityIsReduceTransparencyEnabled(), blurred ? @"yes" : @"nil");
         _sidebarBlurImageView.image = blurred;
         _sidebarBlurImageView.hidden = (blurred == nil);
         _sidebarBlurImageView.alpha = 0;
+        // No blur, the peek strip shows the live terminal sharp
+        // and in full color — a teal t3 status reads as a teal
+        // smudge there (9d054fe on device). Dim it harder so it
+        // recedes instead. With a blur behind it 0.30 is enough,
+        // and the blurred text stays bright.
+        _sidebarDimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:(blurred ? 0.30 : 0.55)];
         _sidebarDimView.hidden = NO;
         _sidebarDimView.alpha = 0;
         _sidebarDismissOverlay.hidden = NO;

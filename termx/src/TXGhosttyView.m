@@ -1599,20 +1599,28 @@ static NSString *TXCleanCopiedText(NSString *text) {
 // another cell and its apprt drops a move of under a pixel. The
 // mouse_over_link action fires inline during the mouse_pos call
 // and stores the URL in _hoveredLinkURL; it is read back right
-// after. Nil when there is no link, when the mouse is captured
-// (the guest app owns it then), or when there is no surface yet.
+// after. The hover itself must carry Command (GHOSTTY_MODS_SUPER):
+// Ghostty matches a link only under Command alone (its default
+// link highlight is hover_mods with ctrlOrSuper), so with no mods
+// the regex never matches and no mouse_over_link action fires —
+// that is why tapping a pairing URL found nothing. Nil when there
+// is no link, when the mouse is captured (the guest app owns it
+// then), or when there is no surface yet.
 // The caller (the tap handler) shows Open/Copy for a URL and
 // does the normal tap-to-focus otherwise, so a plain tap on
 // non-link text never opens anything.
 - (NSString *)linkURLAtPoint:(CGPoint)point {
     if (!_surface) return nil;
     if ([self isMouseCaptured]) return nil;
-    ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
+    // The in/out moves use NONE, the hover over the point uses
+    // SUPER, exactly like libghostty-spm's hoveringLink (its
+    // touchLinkExists/openWebLink pass .super_); the final move
+    // back to NONE leaves the pointer's mods clean.
     _hoveredLinkURL = nil;
-    ghostty_surface_mouse_pos(_surface, -1, -1, mods);
-    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
+    ghostty_surface_mouse_pos(_surface, -1, -1, GHOSTTY_MODS_NONE);
+    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, GHOSTTY_MODS_SUPER);
     NSString *url = _hoveredLinkURL;
-    ghostty_surface_mouse_pos(_surface, -1, -1, mods);
+    ghostty_surface_mouse_pos(_surface, -1, -1, GHOSTTY_MODS_NONE);
     return url;
 }
 
