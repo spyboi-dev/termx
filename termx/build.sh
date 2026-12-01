@@ -31,12 +31,14 @@ OUT=build
 # Absolute: the script cds into $OUT to zip, and the post-build
 # verification below still needs this path after the cd.
 APP="$(pwd)/$OUT/Payload/TermX.app"
-# 26.0: KRuntime declares MinimumOSVersion 26.0 (fork pin e1358dd90,
-# Apple.cmake forces 26.0). The three GPU frameworks it loads must
-# also be 26.0 builds; the preflight below refuses to build while any
-# embedded framework still declares a higher floor, because dyld
-# would reject it on iOS 26 at guest start.
-MIN=26.0
+TOOLS="$(pwd)/tools"
+ENTITLEMENTS="$(pwd)/TermX.entitlements"
+# 27.0 for now: KRuntime declares 26.0 (fork pin e1358dd90), but the
+# three GPU frameworks it loads are still 27.0 builds, and dyld would
+# reject them on iOS 26 at guest start. The preflight below refuses
+# any embedded framework above MIN. Lower to 26.0 once the 26.0 GPU
+# frameworks are vendored (framework workflow).
+MIN=27.0
 
 # Toolchain preflight: a VM restart wipes the apt tools (clang-18,
 # ld64.lld-18 live in /usr/bin, not the workspace), and without this
@@ -172,6 +174,15 @@ ld64.lld-18 -arch arm64 -platform_version ios $MIN 26.5 \
   -lz -lobjc -lSystem -lc++ \
   -o "$APP/TermX"
 
+# Embed the entitlements in the ad-hoc signature: the installer
+# reads them there to decide which capabilities to provision, and
+# without Extended Virtual Addressing the standalone process gets
+# one free run of a few GiB, too small for the guest's native
+# kernel window. lld's ad-hoc signature carries none, so the
+# blob is written in here.
+echo "== entitlements"
+python3 "$TOOLS/embed_entitlements.py" "$APP/TermX" "$ENTITLEMENTS"
+
 cp "$SRC/Info.plist" "$APP/Info.plist"
 cp "$SRC"/icons/*.png "$APP/"
 printf 'APPL????' > "$APP/PkgInfo"
@@ -252,6 +263,13 @@ if ! grep -a -q "$COMMIT" "$BIN"; then
   echo "ERROR: build marker '$COMMIT' not found in the binary." >&2
   exit 1
 fi
+if ! python3 "$TOOLS/embed_entitlements.py" --check "$BIN" \
+    com.apple.developer.kernel.extended-virtual-addressing \
+    com.apple.developer.kernel.increased-memory-limit; then
+  echo "ERROR: entitlements blob missing or invalid in the binary." >&2
+  exit 1
+fi
+echo "   entitlements EVA + increased-memory-limit embedded"
 python3 - "$APP/Info.plist" <<'EOF'
 import plistlib, sys
 with open(sys.argv[1], 'rb') as f:

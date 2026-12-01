@@ -2027,8 +2027,102 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
     return YES;
 }
 
+// The native kernel window the runtime reserves for a guest, and
+// the address-space room kept beside it, mirrored from the
+// runtime's budget (guest_memory_budget.hpp): the window holds
+// the RAM, a vmalloc allowance tracking it between 1 and 4 GiB,
+// and a fixed span for the vhost-user aperture and stub pages;
+// beside the window the process keeps its 1 GiB heap region and
+// 64 MiB for the mappings the host makes once the guest runs. A
+// process signed without Extended Virtual Addressing gets one
+// free run of a few GiB above its guard region, so the window of
+// a large guest does not fit and the runtime refuses the boot;
+// the guest RAM is therefore held to what the widest free run
+// from the kernel's link address (48 GiB) up holds. With the
+// entitlement the system gives the process up to 512 GiB and
+// nothing is held back.
+static uint64_t TXNativeWindowBytes(uint64_t guestBytes) {
+    const uint64_t page = 4096;
+    uint64_t rounded = (guestBytes + page - 1) & ~(page - 1);
+    uint64_t allowance = rounded;
+    if (allowance < (1ULL << 30)) allowance = 1ULL << 30;
+    if (allowance > (4ULL << 30)) allowance = 4ULL << 30;
+    return rounded + allowance + (1ULL << 30) + (32ULL << 10) + 3 * 4096;
+}
+
+// The most guest RAM, in MiB on the runtime's 64 MiB steps from
+// 512, whose window fits this process's address space, or
+// UINT32_MAX where the system does not limit it (Extended Virtual
+// Addressing, or no answer): then the device figure stands. Zero
+// where not even the smallest guest's window fits.
+static uint32_t TXAddressSpaceGuestMemoryCapMiB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
+        count < TASK_VM_INFO_COUNT || info.max_address == 0) {
+        return UINT32_MAX;
+    }
+    uint64_t maxAddress = info.max_address;
+    if (maxAddress >= (512ULL << 30)) {
+        TXLogEngine(@"Address space: max %llu GiB (Extended Virtual Addressing), guest RAM uncapped",
+                    (unsigned long long)(maxAddress >> 30));
+        return UINT32_MAX;
+    }
+    const uint64_t floorAddress = 48ULL << 30;
+    uint64_t cursor = floorAddress;
+    uint64_t widest = 0;
+    BOOL answered = YES;
+    while (cursor < maxAddress) {
+        vm_address_t region = (vm_address_t)cursor;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t regionInfo;
+        mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t result = vm_region_64(mach_task_self(), &region, &size,
+            VM_REGION_BASIC_INFO_64, (vm_region_info_t)&regionInfo,
+            &regionCount, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (result == KERN_INVALID_ADDRESS) {
+            if (maxAddress - cursor > widest) widest = maxAddress - cursor;
+            break;
+        }
+        if (result != KERN_SUCCESS || size == 0) { answered = NO; break; }
+        uint64_t begin = (uint64_t)region;
+        uint64_t end = begin + (uint64_t)size;
+        if (begin >= maxAddress) {
+            if (maxAddress - cursor > widest) widest = maxAddress - cursor;
+            break;
+        }
+        if (end <= cursor) break;
+        if (begin > cursor && begin - cursor > widest) widest = begin - cursor;
+        cursor = end;
+    }
+    if (!answered) return UINT32_MAX;
+    const uint64_t reserve = (1ULL << 30) + (64ULL << 20);
+    uint64_t room = widest > reserve ? widest - reserve : 0;
+    uint32_t capMiB = 0;
+    if (TXNativeWindowBytes(512ULL << 20) <= room) {
+        // The window grows with the RAM, so the steps that fit
+        // are a prefix of the range: binary-search the last one.
+        uint64_t low = 0;
+        uint64_t high = ((1ULL << 20) - 512) / 64;
+        while (low < high) {
+            uint64_t middle = (low + high + 1) / 2;
+            if (TXNativeWindowBytes((512 + middle * 64) << 20) <= room) low = middle;
+            else high = middle - 1;
+        }
+        capMiB = (uint32_t)(512 + low * 64);
+    }
+    TXLogEngine(@"Address space: max %llu GiB, widest free run %llu MiB above 48 GiB, guest RAM cap %u MiB",
+                (unsigned long long)(maxAddress >> 30),
+                (unsigned long long)(widest >> 20), capMiB);
+    return capMiB;
+}
+
 // Guest RAM from the device: all of physical memory except a 1 GiB
-// reserve for iOS and the app itself, with a 2 GiB floor. Read once
+// reserve for iOS and the app itself, with a 2 GiB floor, held to
+// what this process's address space holds (see
+// TXAddressSpaceGuestMemoryCapMiB). Read once
 // at init (so the startup screen shows the real value before the
 // first boot) and once per boot (bootOnView: sets kGuestMemoryMiB
 // from this before the pre-flight). Rounded down to a 64 MiB step,
@@ -2044,6 +2138,18 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
     uint64_t guestMiB = (physicalMiB > 1024) ? (physicalMiB - 1024) : 0;
     guestMiB = (guestMiB / 64) * 64; // round down to a 64 MiB step
     if (guestMiB < 2048) guestMiB = 2048;
+    uint32_t capMiB = TXAddressSpaceGuestMemoryCapMiB();
+    if (capMiB != UINT32_MAX) {
+        if (capMiB == 0) {
+            // No guest window fits this process: boot at the
+            // smallest size so the runtime gives its own verdict
+            // in the log instead of a size it cannot reserve.
+            TXLogEngine(@"Address space cannot hold even the smallest guest window; guest RAM 512 MiB");
+            guestMiB = 512;
+        } else if (guestMiB > capMiB) {
+            guestMiB = capMiB;
+        }
+    }
     return (uint32_t)guestMiB;
 }
 
@@ -2078,7 +2184,7 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
     // struct is built. The value is the same on every boot (physical
     // memory does not change), so recomputing on a retry is harmless.
     kGuestMemoryMiB = TXComputeGuestMemoryMiB();
-    TXLogEngine(@"Guest RAM: %u MiB (device physical memory minus 1 GiB reserve)", kGuestMemoryMiB);
+    TXLogEngine(@"Guest RAM: %u MiB", kGuestMemoryMiB);
     // A stale _quiesced from a previous run must not survive into a
     // fresh boot: a stopped guest has nothing to resume, and a YES
     // here would make the next foreground call resume() on a guest

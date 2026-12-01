@@ -308,6 +308,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIEditMenuInteraction *_selectionMenuInteraction;
     CGPoint _selectionMenuPoint;
     BOOL _selectionDragActive;
+    // Link auto-capture: URLs already surfaced (or seeded from
+    // the screen at appear), so each printed URL pops the Open
+    // URL sheet once; the scan generation debounces output
+    // bursts; the sheet auto-capture presented, so a newer
+    // pairing URL updates it in place instead of stacking.
+    NSMutableSet<NSString *> *_autoCapturedLinkURLs;
+    NSUInteger _linkScanGeneration;
+    __weak TXOpenURLSheetViewController *_autoPresentedSheet;
     // Edge fades (the scroll edge effect): the fade strips at
     // the top and bottom of the terminal, where scrolling text
     // disappears into the fade instead of being cut sharply.
@@ -1697,6 +1705,11 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [_output setFocused:YES];
+    // Link auto-capture: URLs already on screen when the
+    // terminal appears are seeded as seen, so returning here
+    // never pops a sheet for an old URL; only URLs printed
+    // while the terminal is up auto-capture.
+    [self tx_seedAutoCapturedLinks];
     // Pick up a hand-edited ghostty-config.conf (a background line
     // changed in Files while this screen was away): the fades and
     // root view re-derive from the file Ghostty loaded.
@@ -1834,6 +1847,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [self releaseShift];
     [self tx_cancelPaste];
     [self tx_stopSelectionAutoscroll];
+    // A pending link auto-capture scan must not pop a sheet
+    // over whatever screen replaces this one.
+    _linkScanGeneration++;
 }
 
 // VoiceOver label for a key title: the glyphs and abbreviations
@@ -2045,6 +2061,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self releaseShift];
     [self tx_cancelPaste];
     [self tx_stopSelectionAutoscroll];
+    _linkScanGeneration++;
 }
 
 // Invalidate the in-flight paste, if any: its next chunk sees a
@@ -3391,6 +3408,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // is a page sheet, so the terminal behind is dimmed. No Copy row;
 // long-press selection still provides Copy.
 - (void)tx_showOpenURLSheetForURL:(NSString *)urlString {
+    // A URL the user opened by tap counts as captured: the
+    // auto-capture scan must not pop it again after dismissal.
+    if (!_autoCapturedLinkURLs) _autoCapturedLinkURLs = [NSMutableSet set];
+    [_autoCapturedLinkURLs addObject:urlString];
+    [self tx_showOpenURLSheetForURL:urlString autoCaptured:NO];
+}
+
+- (void)tx_showOpenURLSheetForURL:(NSString *)urlString autoCaptured:(BOOL)autoCaptured {
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) return;
     TXOpenURLSheetViewController *sheet = [[TXOpenURLSheetViewController alloc] initWithURL:url];
@@ -3406,7 +3431,72 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     nav.navigationBar.compactAppearance = appearance;
     nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [sheet tx_updateSheetDetents];
+    if (autoCaptured) _autoPresentedSheet = sheet;
     [self presentViewController:nav animated:YES completion:nil];
+}
+
+// --- Link auto-capture ---
+//
+// A tool printing a pairing URL surfaces the Open URL sheet
+// without a tap: Swipterm's sheet pops when its guest opens a
+// URL (the host `open` command), and TermX has no guest-to-host
+// channel to hear that, so the printed URL itself is the
+// signal. Output schedules a debounced scan of the visible
+// screen; a URL not seen before pops the sheet once. A pairing
+// URL (fragment or query) wins over a plain one in the same
+// burst, so t3's "Listening on" line never pops ahead of its
+// pairing URL, and a newer pairing URL updates a sheet
+// auto-capture already presented instead of stacking a second.
+
+- (void)tx_seedAutoCapturedLinks {
+    if (!_autoCapturedLinkURLs) _autoCapturedLinkURLs = [NSMutableSet set];
+    [_autoCapturedLinkURLs addObjectsFromArray:[_output visibleLinkURLs]];
+}
+
+- (void)tx_scheduleLinkAutoCaptureScan {
+    NSUInteger generation = ++_linkScanGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_linkScanGeneration != generation) return;
+        [strongSelf tx_runLinkAutoCaptureScan];
+    });
+}
+
+- (void)tx_runLinkAutoCaptureScan {
+    if (!self.view.window || _sidebarVisible) return;
+    if (_engine.state != TermXStateRunning) return;
+    if (!_autoCapturedLinkURLs) _autoCapturedLinkURLs = [NSMutableSet set];
+    NSArray<NSString *> *urls = [_output visibleLinkURLs];
+    NSMutableArray<NSString *> *unseen = [NSMutableArray array];
+    for (NSString *url in urls) {
+        if (![_autoCapturedLinkURLs containsObject:url]) [unseen addObject:url];
+    }
+    if (unseen.count == 0) return;
+    // A pairing URL (fragment or query) wins; otherwise the
+    // newest unseen URL.
+    NSString *pick = unseen.lastObject;
+    for (NSString *url in unseen) {
+        if ([url containsString:@"#"] || [url containsString:@"?"]) pick = url;
+    }
+    // A sheet auto-capture presented is still up: follow the
+    // newer URL in place.
+    if (_autoPresentedSheet && _autoPresentedSheet.navigationController.presentingViewController == self) {
+        [_autoCapturedLinkURLs addObjectsFromArray:urls];
+        [_autoPresentedSheet tx_updateURL:[NSURL URLWithString:pick]];
+        TXLogEngine(@"Link auto-capture: updated sheet to %@", pick);
+        return;
+    }
+    // Something else is presented (Settings, a sheet from a
+    // tap): do not stack; retry shortly without marking seen.
+    if (self.presentedViewController) {
+        [self tx_scheduleLinkAutoCaptureScan];
+        return;
+    }
+    [_autoCapturedLinkURLs addObjectsFromArray:urls];
+    [_selectionMenuInteraction dismissMenu];
+    TXLogEngine(@"Link auto-capture: presenting %@", pick);
+    [self tx_showOpenURLSheetForURL:pick autoCaptured:YES];
 }
 
 - (void)onLongPressTerminal:(UILongPressGestureRecognizer *)press {
@@ -3831,6 +3921,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
                 }
             }
         }
+        // Link auto-capture: output may have printed a URL (a
+        // pairing link). The scan is debounced, so a burst of
+        // output settles first and only the newest URL pops.
+        [self tx_scheduleLinkAutoCaptureScan];
     });
 }
 

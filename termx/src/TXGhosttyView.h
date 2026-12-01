@@ -218,7 +218,23 @@ typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
 // owns the mouse then, and a probe would move its pointer. View
 // points, like selectWordAtPoint: (the surface converts them with
 // the content scale).
+//
+// When the Ghostty probe finds nothing, a text fallback runs: the
+// point is mapped to a grid cell from the cell size Ghostty
+// reports, the visible rows are joined across soft wraps, and the
+// URL whose span holds the tapped cell wins. The probe's chain
+// (mods, the link-refresh gate, the preview gate, the action) can
+// fail silently; the fallback cannot — it reads the same text the
+// user sees, fragment included.
 - (NSString *)linkURLAtPoint:(CGPoint)point;
+
+// The http/https URLs on the visible screen, in reading order,
+// duplicates removed. Wrapped rows are joined first, so a pairing
+// URL split across two rows reads whole, fragment included. The
+// controller's auto-capture scans this after output settles: a
+// tool printing a pairing URL surfaces the Open URL sheet without
+// a tap, the way Swipterm's sheet pops when its guest opens a URL.
+- (NSArray<NSString *> *)visibleLinkURLs;
 
 // Text selection, Ghostty's native mouse selection. The highlight
 // is rendered by Ghostty itself in the Metal layer, so it matches

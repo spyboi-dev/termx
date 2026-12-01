@@ -19,6 +19,8 @@
 - (void)tx_tick;
 - (void)tx_requestFrame;
 - (void)tx_setHoveredLinkURL:(NSString *)url;
+- (void)tx_setCellSizeWidth:(uint32_t)width height:(uint32_t)height;
+- (CGPoint)tx_surfacePoint:(CGPoint)point;
 - (void)tx_updateSublayerFrames;
 - (void)tx_setViewportColumns:(uint16_t)cols rows:(uint16_t)rows widthPx:(uint32_t)w heightPx:(uint32_t)h;
 - (void)tx_ringBell;
@@ -110,6 +112,20 @@ static void TXGhosttyWakeup(void *userdata) {
 // inline during that call, on the calling thread.
 static bool TXGhosttyAction(ghostty_app_t app, ghostty_target_s target, ghostty_action_s action) {
     (void)target;
+    if (action.tag == GHOSTTY_ACTION_CELL_SIZE) {
+        // The grid's cell size in pixels. Stored for the link
+        // probe's text fallback, which maps a tap point to a
+        // cell: the C API has no cell-size getter, so this
+        // action (fired on surface init, resize and font
+        // change) is the only source. Stored directly, like
+        // the link actions: plain integers, no view state
+        // beyond them.
+        TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
+        if (!view) return true;
+        [view tx_setCellSizeWidth:action.action.cell_size.width
+                           height:action.action.cell_size.height];
+        return true;
+    }
     if (action.tag == GHOSTTY_ACTION_MOUSE_OVER_LINK) {
         // The URL under the mouse (empty when the pointer left a
         // link). Ghostty auto-detects links in the output as it
@@ -289,6 +305,11 @@ static void TXGhosttyWriteClipboard(
     // (linkURLAtPoint:). Set by the action callback, read on the
     // main thread right after a mouse_pos.
     NSString *_hoveredLinkURL;
+    // The grid's cell size in pixels, from the CELL_SIZE action
+    // (0 until Ghostty first reports it). The link probe's text
+    // fallback maps a tap point to a cell with it.
+    uint32_t _cellWidthPx;
+    uint32_t _cellHeightPx;
     CGFloat _pinchLastScale; // pinch-zoom: scale at the last step taken
     CGFloat _pinchFontSize;  // pinch-zoom: font size tracked on this side
     // Scrollback scrolling: the pan's last translation (the delta
@@ -1640,7 +1661,9 @@ static NSString *TXCleanCopiedText(NSString *text) {
     if (!_surface) return;
     ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
     // View points: the surface converts them with the content
-    // scale (the same as the reference's sendPointerPosition).
+    // scale (the same as the reference's sendPointerPosition),
+    // with the smooth-scroll fraction added (tx_surfacePoint:).
+    point = [self tx_surfacePoint:point];
     ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
     // Double-click: two press/release pairs sent in one turn,
     // inside Ghostty's 500 ms click interval (click-repeat-interval
@@ -1656,6 +1679,7 @@ static NSString *TXCleanCopiedText(NSString *text) {
 
 - (void)extendSelectionToPoint:(CGPoint)point {
     if (!_surface) return;
+    point = [self tx_surfacePoint:point];
     ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, (ghostty_input_mods_e)0);
 }
 
@@ -1684,7 +1708,9 @@ static NSString *TXCleanCopiedText(NSString *text) {
     if (!_surface) return;
     ghostty_input_mods_e mods = (ghostty_input_mods_e)0;
     // View points: the surface converts them with the content
-    // scale (the same as the reference's sendPointerPosition).
+    // scale (the same as the reference's sendPointerPosition),
+    // with the smooth-scroll fraction added (tx_surfacePoint:).
+    point = [self tx_surfacePoint:point];
     ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, mods);
     ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods);
     ghostty_surface_mouse_button(_surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods);
@@ -1710,28 +1736,289 @@ static NSString *TXCleanCopiedText(NSString *text) {
 // that is why tapping a pairing URL found nothing. Nil when there
 // is no link, when the mouse is captured (the guest app owns it
 // then), or when there is no surface yet.
-// The caller (the tap handler) shows Open/Copy for a URL and
-// does the normal tap-to-focus otherwise, so a plain tap on
-// non-link text never opens anything.
+//
+// The probe's chain can still fail silently on device (the
+// link-refresh gate, the preview gate, the mouse state), and it
+// did: the fw46-fix build still showed no sheet on a pairing-URL
+// tap. So when the probe finds nothing, a text fallback runs: the
+// tap is mapped to a grid cell from the cell size Ghostty
+// reports (CELL_SIZE), the visible rows are joined across soft
+// wraps, and the URL whose span holds the tapped cell wins. It
+// reads the same text the user sees, fragment included, so a
+// wrapped pairing URL resolves whole from either row. Both
+// paths log, so the next engine log says which one answered.
+// The caller (the tap handler) shows the Open URL sheet for a
+// URL and does the normal tap-to-focus otherwise, so a plain tap
+// on non-link text never opens anything.
 - (NSString *)linkURLAtPoint:(CGPoint)point {
     if (!_surface) return nil;
-    if ([self isMouseCaptured]) return nil;
+    if ([self isMouseCaptured]) {
+        TXLogEngine(@"Link probe: point=%@ captured=1 url=nil", NSStringFromCGPoint(point));
+        return nil;
+    }
     // The in/out moves use NONE, the hover over the point uses
     // SUPER, exactly like libghostty-spm's hoveringLink (its
     // touchLinkExists/openWebLink pass .super_); the final move
     // back to NONE leaves the pointer's mods clean.
+    CGPoint sent = [self tx_surfacePoint:point];
     _hoveredLinkURL = nil;
     ghostty_surface_mouse_pos(_surface, -1, -1, GHOSTTY_MODS_NONE);
-    ghostty_surface_mouse_pos(_surface, (double)point.x, (double)point.y, GHOSTTY_MODS_SUPER);
+    ghostty_surface_mouse_pos(_surface, (double)sent.x, (double)sent.y, GHOSTTY_MODS_SUPER);
     NSString *url = _hoveredLinkURL;
     ghostty_surface_mouse_pos(_surface, -1, -1, GHOSTTY_MODS_NONE);
-    return url;
+    if (url.length > 0) {
+        TXLogEngine(@"Link probe: point=%@ captured=0 ghostty=%@", NSStringFromCGPoint(point), url);
+        return url;
+    }
+    NSString *fallback = [self tx_linkURLFromScreenTextAtPoint:point];
+    TXLogEngine(@"Link probe: point=%@ captured=0 ghostty=nil fallback=%@",
+                NSStringFromCGPoint(point), fallback ?: @"nil");
+    return fallback;
+}
+
+// The visible screen's rows as Ghostty formats them, untrimmed:
+// one string per viewport row, padded to the row count. The
+// trimmed visibleScreenText cannot tell a wrapped row (full to
+// the last column) from a short one, and the join below needs
+// exactly that.
+- (NSArray<NSString *> *)tx_rawVisibleScreenRows {
+    if (!_surface || _viewportColumns == 0 || _viewportRows == 0) return @[];
+    ghostty_selection_s sel;
+    memset(&sel, 0, sizeof(sel));
+    sel.top_left.tag = GHOSTTY_POINT_VIEWPORT;
+    sel.top_left.coord = GHOSTTY_POINT_COORD_TOP_LEFT;
+    sel.top_left.x = 0;
+    sel.top_left.y = 0;
+    sel.bottom_right.tag = GHOSTTY_POINT_VIEWPORT;
+    sel.bottom_right.coord = GHOSTTY_POINT_COORD_BOTTOM_RIGHT;
+    sel.bottom_right.x = (uint32_t)(_viewportColumns - 1);
+    sel.bottom_right.y = (uint32_t)(_viewportRows - 1);
+    sel.rectangle = false;
+    ghostty_text_s text;
+    memset(&text, 0, sizeof(text));
+    if (!ghostty_surface_read_text(_surface, sel, &text)) return @[];
+    NSString *result = @"";
+    if (text.text && text.text_len > 0) {
+        result = [[NSString alloc] initWithBytes:text.text
+                                          length:(NSUInteger)text.text_len
+                                        encoding:NSUTF8StringEncoding] ?: @"";
+    }
+    ghostty_surface_free_text(_surface, &text);
+    NSMutableArray<NSString *> *rows = [[result componentsSeparatedByString:@"\n"] mutableCopy];
+    while (rows.count < _viewportRows) [rows addObject:@""];
+    return rows;
+}
+
+// A row's width in terminal cells: one per composed character,
+// two for East Asian wide scalars. URLs are ASCII, so this is
+// exact where it matters; wide text only has to not break the
+// wrapped-row test below.
+static NSUInteger TXCellCountOfString(NSString *string) {
+    __block NSUInteger cells = 0;
+    [string enumerateSubstringsInRange:NSMakeRange(0, string.length)
+                               options:NSStringEnumerationByComposedCharacterSequences
+                            usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
+        (void)range; (void)enclosing; (void)stop;
+        uint32_t scalar = 0;
+        if (substring.length > 0) {
+            unichar c0 = [substring characterAtIndex:0];
+            if (c0 >= 0xD800 && c0 <= 0xDBFF && substring.length > 1) {
+                unichar c1 = [substring characterAtIndex:1];
+                scalar = 0x10000 + ((uint32_t)(c0 - 0xD800) << 10) + (uint32_t)(c1 - 0xDC00);
+            } else {
+                scalar = c0;
+            }
+        }
+        BOOL wide = (scalar >= 0x1100 && scalar <= 0x115F) ||
+                    (scalar >= 0x2E80 && scalar <= 0x9FFF) ||
+                    (scalar >= 0xA000 && scalar <= 0xA4CF) ||
+                    (scalar >= 0xAC00 && scalar <= 0xD7A3) ||
+                    (scalar >= 0xF900 && scalar <= 0xFAFF) ||
+                    (scalar >= 0xFE30 && scalar <= 0xFE6F) ||
+                    (scalar >= 0xFF00 && scalar <= 0xFF60) ||
+                    (scalar >= 0x1F300 && scalar <= 0x1F9FF) ||
+                    (scalar >= 0x20000 && scalar <= 0x3FFFD);
+        cells += wide ? 2 : 1;
+    }];
+    return cells;
+}
+
+// The character offset in a row of the composed character
+// holding cell column `col` (the row's length past its end).
+static NSUInteger TXCharOffsetForCellColumn(NSString *row, NSUInteger col) {
+    __block NSUInteger cells = 0;
+    __block NSUInteger offset = row.length;
+    [row enumerateSubstringsInRange:NSMakeRange(0, row.length)
+                            options:NSStringEnumerationByComposedCharacterSequences
+                         usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
+        (void)enclosing;
+        if (cells >= col) {
+            offset = range.location;
+            *stop = YES;
+            return;
+        }
+        cells += TXCellCountOfString(substring);
+        if (cells > col) {
+            offset = range.location;
+            *stop = YES;
+        }
+    }];
+    return offset;
+}
+
+// The visible screen as logical lines: soft-wrapped rows joined
+// (a row full to the last column continues on the next), each
+// line carrying its row segments so a (row, column) tap maps to
+// a character offset in the joined text. Ghostty's own link
+// matching joins wraps the same way (selectLine across
+// soft-wrapped rows); this is the app-side mirror for the
+// fallback and the auto-capture scan.
+- (NSArray<NSDictionary *> *)tx_logicalLines {
+    NSArray<NSString *> *rows = [self tx_rawVisibleScreenRows];
+    NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
+    NSMutableString *current = nil;
+    NSMutableArray<NSDictionary *> *segments = nil;
+    for (NSUInteger r = 0; r < rows.count; r++) {
+        NSString *row = rows[r];
+        if (!current) {
+            current = [NSMutableString string];
+            segments = [NSMutableArray array];
+        }
+        [segments addObject:@{ @"row": @(r), @"start": @(current.length), @"text": row }];
+        [current appendString:row];
+        BOOL wrapped = TXCellCountOfString(row) >= _viewportColumns;
+        if (!wrapped || r + 1 >= rows.count) {
+            [lines addObject:@{ @"text": [current copy], @"segments": [segments copy] }];
+            current = nil;
+            segments = nil;
+        }
+    }
+    return lines;
+}
+
+// Link matches in a logical line (NSDataDetector: URLs and
+// emails, fragments included), as {range, text} pairs in order.
+static NSArray<NSDictionary *> *TXLinkMatchesInLine(NSString *line) {
+    if (line.length == 0) return @[];
+    static NSDataDetector *detector = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        detector = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:nil];
+    });
+    if (!detector) return @[];
+    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+    for (NSTextCheckingResult *match in [detector matchesInString:line options:0 range:NSMakeRange(0, line.length)]) {
+        if (match.resultType != NSTextCheckingTypeLink) continue;
+        NSString *text = [line substringWithRange:match.range];
+        if (text.length == 0) continue;
+        [matches addObject:@{ @"range": [NSValue valueWithRange:match.range], @"text": text }];
+    }
+    return matches;
+}
+
+// The text fallback for the link probe: map the tap to a cell,
+// join the wrapped rows, and return the link whose span holds
+// the tapped cell. Nil when the geometry is unknown (no cell
+// size reported yet) or no link holds the cell.
+- (NSString *)tx_linkURLFromScreenTextAtPoint:(CGPoint)point {
+    if (_viewportColumns == 0 || _viewportRows == 0) return nil;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale <= 0) return nil;
+    CGFloat wPx = _syncedSizePt.width * scale;
+    CGFloat hPx = _syncedSizePt.height * scale;
+    if (wPx <= 0 || hPx <= 0) {
+        wPx = _lastSizePx.width;
+        hPx = _lastSizePx.height;
+    }
+    if (wPx <= 0 || hPx <= 0) return nil;
+    CGFloat cellW = _cellWidthPx > 0 ? (CGFloat)_cellWidthPx : wPx / (CGFloat)_viewportColumns;
+    CGFloat cellH = _cellHeightPx > 0 ? (CGFloat)_cellHeightPx : 0;
+    CGFloat fractionPx = 0;
+    ghostty_surface_smooth_scroll_s state;
+    memset(&state, 0, sizeof(state));
+    ghostty_surface_smooth_scroll(_surface, &state);
+    if (state.available) {
+        if (cellH <= 0 && state.cell_height > 0) cellH = (CGFloat)state.cell_height;
+        fractionPx = (CGFloat)state.fraction;
+    }
+    if (cellH <= 0) cellH = hPx / (CGFloat)_viewportRows;
+    if (cellW <= 0 || cellH <= 0) return nil;
+    // Ghostty balances its window padding, so the leftover
+    // pixels split evenly on both sides; half the leftover is
+    // the padding estimate. It is a few pixels either way, well
+    // under a cell.
+    CGFloat padL = MAX(0, (wPx - cellW * (CGFloat)_viewportColumns) / 2);
+    CGFloat padT = MAX(0, (hPx - cellH * (CGFloat)_viewportRows) / 2);
+    CGFloat xPx = point.x * scale;
+    CGFloat yPx = point.y * scale + fractionPx;
+    NSInteger col = (NSInteger)floor((xPx - padL) / cellW);
+    NSInteger row = (NSInteger)floor((yPx - padT) / cellH);
+    col = MAX(0, MIN(col, (NSInteger)_viewportColumns - 1));
+    row = MAX(0, MIN(row, (NSInteger)_viewportRows - 1));
+    for (NSDictionary *line in [self tx_logicalLines]) {
+        for (NSDictionary *segment in line[@"segments"]) {
+            if ([segment[@"row"] integerValue] != row) continue;
+            NSUInteger offsetInLine = [segment[@"start"] unsignedIntegerValue] +
+                TXCharOffsetForCellColumn(segment[@"text"], (NSUInteger)col);
+            for (NSDictionary *match in TXLinkMatchesInLine(line[@"text"])) {
+                NSRange range = [match[@"range"] rangeValue];
+                if (offsetInLine >= range.location && offsetInLine < range.location + range.length) {
+                    return match[@"text"];
+                }
+            }
+            return nil;
+        }
+    }
+    return nil;
+}
+
+// The http/https URLs on the visible screen, in reading order,
+// duplicates removed (see the header).
+- (NSArray<NSString *> *)visibleLinkURLs {
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary *line in [self tx_logicalLines]) {
+        for (NSDictionary *match in TXLinkMatchesInLine(line[@"text"])) {
+            NSString *text = match[@"text"];
+            NSString *lower = text.lowercaseString;
+            if (![lower hasPrefix:@"http://"] && ![lower hasPrefix:@"https://"]) continue;
+            if ([seen containsObject:text]) continue;
+            [seen addObject:text];
+            [urls addObject:text];
+        }
+    }
+    return urls;
 }
 
 // The action callback is a C function, so it cannot touch the
 // ivar directly (it is @protected); it stores through here.
 - (void)tx_setHoveredLinkURL:(NSString *)url {
     _hoveredLinkURL = url;
+}
+
+- (void)tx_setCellSizeWidth:(uint32_t)width height:(uint32_t)height {
+    _cellWidthPx = width;
+    _cellHeightPx = height;
+}
+
+// The point as the engine sees it: with the part of a row a
+// viewport resting between rows is drawn above the engine's rows
+// (the smooth-scroll fraction, in pixels) added to y, the way
+// libghostty-spm's surfacePoint does. Ghostty's posToViewport
+// does not account for the fraction, so without this a tap or
+// selection while scrolled mid-row lands a fraction of a row
+// off. At the bottom the fraction is zero, so this is the
+// identity there.
+- (CGPoint)tx_surfacePoint:(CGPoint)point {
+    if (!_surface) return point;
+    ghostty_surface_smooth_scroll_s state;
+    memset(&state, 0, sizeof(state));
+    ghostty_surface_smooth_scroll(_surface, &state);
+    if (!state.available || state.fraction == 0) return point;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale <= 0) return point;
+    point.y += (CGFloat)state.fraction / scale;
+    return point;
 }
 
 

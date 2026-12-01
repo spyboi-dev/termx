@@ -115,7 +115,21 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    [self tx_buildContent];
+}
 
+// Swap the URL in place: rebuild the content for the new URL
+// and refit the detent. No-op when the URL is unchanged.
+- (void)tx_updateURL:(NSURL *)url {
+    if ([url isEqual:self.url]) return;
+    _url = url;
+    if (!self.isViewLoaded) return;
+    [self tx_buildContent];
+    [self tx_updateSheetDetents];
+}
+
+- (void)tx_buildContent {
+    [_scrollView removeFromSuperview];
     _scrollView = [[UIScrollView alloc] init];
     _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
     _scrollView.backgroundColor = [UIColor clearColor];

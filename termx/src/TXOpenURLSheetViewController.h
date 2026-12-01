@@ -17,6 +17,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, strong, readonly) NSURL *url;
 
+// Point the sheet at a different URL in place (auto-capture: a
+// tool printed a newer pairing URL while the sheet was up, so
+// the sheet follows it instead of stacking a second sheet).
+- (void)tx_updateURL:(NSURL *)url;
+
 // Total sheet height (grabber + nav bar + content + safe area) for the
 // custom detent. When the QR code screen is on top, the height grows to
 // fit the QR square (Swipterm's navBarHeight + min(sheetWidth, 420)).
