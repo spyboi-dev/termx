@@ -27,6 +27,13 @@
 // across relaunches. Display names are positional ("iphone",
 // "iphone 2", ...) and re-derive when a window closes.
 //
+// A shortcut (TXTerminalShortcut) opens a window the same way,
+// then types its command only once the new window is observed at
+// a prompt — the pending-shortcut flush in the implementation,
+// gated on the first-start settle, or on a prompt in the fresh
+// console tail plus the visible screen at a prompt. A window that
+// never settles never gets the command: no blind send, no retry.
+//
 // The first start types a command into the shell, so it only runs
 // when the shell is at a prompt (isShellAtPrompt, from the visible
 // screen). Otherwise the user gets an alert instead of text typed
@@ -46,6 +53,7 @@
 
 @class TXGhosttyView;
 @class TXTerminalSession;
+@class TXTerminalShortcut;
 
 @protocol TXTerminalSessionManagerDelegate <NSObject>
 // Sessions, current index, or tmux state changed: refresh the top
@@ -87,8 +95,21 @@
 // instead). Returns YES when creation actually started, NO when it
 // no-opped, so the caller knows whether to close the sidebar.
 - (BOOL)createSession;
+// The + menu with a shortcut: open a new window and run the
+// shortcut's command in it, but only once the new window is
+// observed at a prompt (see the pending-shortcut flush in the
+// implementation: the first-start settle, or a prompt in the
+// fresh console tail plus the visible screen at a prompt). If the
+// window never settles, the command simply never types: no blind
+// send, no retry. Same no-op rules and return value as
+// createSession.
+- (BOOL)createSessionWithShortcut:(TXTerminalShortcut *)shortcut;
 // Switch the visible tmux window to the session at index.
 - (void)switchToSessionAtIndex:(NSUInteger)index;
+// Move to the session offset steps from the current one, wrapping
+// around the ends (Swipterm's selectAdjacentSession). No-op when
+// there is only one session.
+- (void)selectAdjacentSessionWithOffset:(NSInteger)offset;
 // Close the session at index. No-op when it is the only one.
 - (void)closeSessionAtIndex:(NSUInteger)index;
 // Back to one plain-shell session (guest rebooted, tmux gone).

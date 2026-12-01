@@ -71,6 +71,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 @property (nonatomic, assign) int64_t lastReceived;
 @property (nonatomic, strong, nullable) NSDate *lastRateTime;
 @property (nonatomic, assign) double lastRate;
+// Boot-failure sheet: shown once per entry into Failed (see
+// maybePresentBootFailureSheet). Reset when the state leaves
+// Failed, so a later failure shows it again. The weak sheet
+// reference is nil once the sheet is dismissed, so it also tells
+// whether the sheet is still up.
+@property (nonatomic, assign) BOOL bootFailureSheetShown;
+@property (nonatomic, weak, nullable) UIAlertController *bootFailureSheet;
 @end
 
 @implementation TXStartupViewController
@@ -485,6 +492,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self maybeAutoBoot];
     [self maybeScheduleBootRetry];
     [self maybeStartPendingUpdate];
+    [self maybePresentBootFailureSheet];
 }
 
 // The one button follows the engine state, and only the state:
@@ -992,6 +1000,113 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         TXLogEngine(@"Boot failed — retrying automatically");
         [engine2 bootOnView:strongSelf.guestView];
     });
+}
+
+// Boot-failure sheet (Swipterm's BootFailurePrompt pattern: the
+// failure message and its named actions in one place, instead of
+// the remedy hiding in button labels). Shown once per entry into
+// Failed: refresh() polls every 0.5 s, so the flag — not the poll —
+// decides. A sheet already up is never re-presented, and a sheet
+// dismissed for this failure stays dismissed until the state
+// leaves Failed and fails again. When the failure ends (a retry
+// is booting, or the user reinstalled) the sheet comes down on its
+// own, so it never sits over a booting guest or blocks the
+// terminal auto-presentation. No kernel picker: TermX has one
+// kernel, so there is nothing to pick.
+- (void)maybePresentBootFailureSheet {
+    KernEngine *engine = [KernEngine shared];
+    if (engine.state != TermXStateFailed) {
+        self.bootFailureSheetShown = NO;
+        // Take the sheet down if it is still up and not already
+        // dismissing (the user tapped an action and its dismissal
+        // is in flight — a second dismiss would warn).
+        if (self.bootFailureSheet && self.presentedViewController == self.bootFailureSheet &&
+            !self.bootFailureSheet.beingDismissed) {
+            [self dismissViewControllerAnimated:YES completion:nil];
+        }
+        return;
+    }
+    if (self.bootFailureSheetShown) return;
+    if (!self.view.window) return;
+    // Something else is already up (Log, About, the size sheet,
+    // the erase confirmation): wait for it to close. The flag
+    // stays clear, so the next poll tick shows the sheet then.
+    if (self.presentedViewController) return;
+    self.bootFailureSheetShown = YES;
+    // The existing status text, capped the same way as the reason
+    // label in refreshHeader: it can carry a raw console line.
+    NSString *reason = engine.statusText ?: @"Something failed — check the log for the exact reason.";
+    if (reason.length > 200) {
+        reason = [[reason substringToIndex:200] stringByAppendingString:@"…"];
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Boot failed"
+                                                                   message:reason
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    // Every action runs after the sheet finishes dismissing: the
+    // sheet dismisses itself on tap, and presenting another sheet
+    // (Log, the erase confirmation, the size picker) while that
+    // dismissal is in flight warns. Retry and Reinstall need no
+    // presentation, but the same deferral keeps them out of the
+    // dismissal too.
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Retry now" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf retryBootNow];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"View logs" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf logTapped];
+        });
+    }]];
+    // The remedy follows the actionButton's own condition, not just
+    // the step: a storage failure with a disk present is fixed by
+    // erasing it (reinstalling would boot into the same broken disk
+    // again); with no disk there is nothing to erase, so the
+    // install flow — which creates the disk — is the remedy.
+    if (engine.failedStep == TXBootStepStorage && engine.dataDiskExists) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Erase data disk and start fresh" style:UIAlertActionStyleDestructive handler:^(__kindof UIAlertAction *action) {
+            (void)action;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf eraseTapped];
+            });
+        }]];
+    } else {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Reinstall image" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+            (void)action;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf actionTapped];
+            });
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.actionButton;
+    sheet.popoverPresentationController.sourceRect = self.actionButton.bounds;
+    self.bootFailureSheet = sheet;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Manual boot retry: the same three calls as a manual Start (see
+// startTapped and the Stopped branch of actionTapped) — a fresh
+// automatic retry if this boot fails, JIT best-effort, then boot
+// on the guest view. Booting from Failed is the path the automatic
+// retry already uses (see maybeScheduleBootRetry).
+- (void)retryBootNow {
+    KernEngine *engine = [KernEngine shared];
+    if (engine.state != TermXStateFailed) return;
+    [engine.flow resetRetry];
+    [self autoEnableJITForBoot];
+    [engine bootOnView:self.guestView];
 }
 
 // The pending Update: the user tapped Update while the guest was

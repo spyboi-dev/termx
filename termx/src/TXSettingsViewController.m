@@ -11,7 +11,9 @@
 #import "TXLocalhostDetailViewController.h"
 #import "TXLocalhostProxy.h"
 #import "TXLog.h"
+#import "TXShortcutsViewController.h"
 #import "TXStikJITCoordinator.h"
+#import "TXTerminalShortcut.h"
 #import "TXTheme.h"
 #import <CoreLocation/CoreLocation.h>
 
@@ -33,10 +35,36 @@ static NSArray<NSNumber *> *TXEffectiveConfiguredPorts(void) {
     return [TXLocalhostProxy configuredPorts];
 }
 
-// Sections. Container first, then Terminal, then About — the
-// screenshot's order, with About appended at the bottom.
+// Statistics formatting, Swipterm's PowerUsageView rules: energy in
+// mWh (nJ / 3.6e9), Wh above 1000 mWh; CPU time in ms under a
+// second, h/min/s above it.
+static NSString *TXFormatEnergyMilliWattHours(unsigned long long nanojoules) {
+    double mWh = (double)nanojoules / 3600000000.0;
+    if (mWh >= 1000) return [NSString stringWithFormat:@"%.2f Wh", mWh / 1000.0];
+    if (mWh >= 10) return [NSString stringWithFormat:@"%.1f mWh", mWh];
+    if (mWh >= 0.01) return [NSString stringWithFormat:@"%.2f mWh", mWh];
+    if (nanojoules > 0) return @"< 0.01 mWh";
+    return @"0 mWh";
+}
+
+static NSString *TXFormatCPUDuration(unsigned long long nanoseconds) {
+    unsigned long long microseconds = nanoseconds / 1000;
+    if (microseconds < 1000000) {
+        return [NSString stringWithFormat:@"%.0f ms", (double)microseconds / 1000.0];
+    }
+    NSDateComponentsFormatter *formatter = [[NSDateComponentsFormatter alloc] init];
+    formatter.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    formatter.unitsStyle = NSDateComponentsFormatterUnitsStyleShort;
+    formatter.maximumUnitCount = 2;
+    return [formatter stringFromTimeInterval:(NSTimeInterval)microseconds / 1000000.0] ?: @"—";
+}
+
+// Sections. Container first, then Statistics (Swipterm's placement:
+// Statistics sits between the containers and Terminal), then
+// Terminal, then About.
 typedef NS_ENUM(NSInteger, TXSettingsSection) {
     TXSettingsSectionContainer = 0,
+    TXSettingsSectionStatistics,
     TXSettingsSectionTerminal,
     TXSettingsSectionAbout,
     TXSettingsSectionCount,
@@ -57,12 +85,31 @@ typedef NS_ENUM(NSInteger, TXSettingsContainerRow) {
     TXSettingsContainerRowCount,
 };
 
+// Terminal rows: the Ghostty configuration, then Shortcuts
+// (saved named commands, run in a new window from the sidebar +
+// menu).
+typedef NS_ENUM(NSInteger, TXSettingsTerminalRow) {
+    TXSettingsTerminalRowGhostty = 0,
+    TXSettingsTerminalRowShortcuts,
+    TXSettingsTerminalRowCount,
+};
+
 // About rows: the About page, then Startup (the way back to the
 // startup screen, which used to be a sidebar nav row).
 typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
     TXSettingsAboutRowAbout = 0,
     TXSettingsAboutRowStartup,
     TXSettingsAboutRowCount,
+};
+
+// Statistics rows: host-only v1 totals from KernEngine (whole app
+// process, all launches), plus the live memory footprint. Read-only:
+// no detail page, no Reset in v1.
+typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
+    TXSettingsStatisticsRowEnergy = 0,
+    TXSettingsStatisticsRowCPUTime,
+    TXSettingsStatisticsRowMemory,
+    TXSettingsStatisticsRowCount,
 };
 
 @interface TXSettingsViewController ()
@@ -142,7 +189,8 @@ typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
     (void)tableView;
     switch (section) {
         case TXSettingsSectionContainer: return TXSettingsContainerRowCount;
-        case TXSettingsSectionTerminal: return 1;
+        case TXSettingsSectionStatistics: return TXSettingsStatisticsRowCount;
+        case TXSettingsSectionTerminal: return TXSettingsTerminalRowCount;
         case TXSettingsSectionAbout: return TXSettingsAboutRowCount;
         default: return 0;
     }
@@ -152,6 +200,7 @@ typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
     (void)tableView;
     switch (section) {
         case TXSettingsSectionContainer: return @"Container";
+        case TXSettingsSectionStatistics: return @"Statistics";
         case TXSettingsSectionTerminal: return @"Terminal";
         case TXSettingsSectionAbout: return @"About";
         default: return nil;
@@ -243,9 +292,48 @@ typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
             }
             default: break;
         }
+    } else if (indexPath.section == TXSettingsSectionStatistics) {
+        // Host-only v1 totals, all launches. Read-only rows: no
+        // tap action (didSelectRowAtIndexPath has no case for this
+        // section) and no Reset in v1.
+        KernEngine *engine = [KernEngine shared];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        switch (indexPath.row) {
+            case TXSettingsStatisticsRowEnergy: {
+                cell.textLabel.text = @"Energy";
+                cell.detailTextLabel.text = TXFormatEnergyMilliWattHours(engine.totalEnergyNanojoules);
+                break;
+            }
+            case TXSettingsStatisticsRowCPUTime: {
+                cell.textLabel.text = @"CPU Time";
+                cell.detailTextLabel.text = TXFormatCPUDuration(engine.totalCpuNanoseconds);
+                break;
+            }
+            case TXSettingsStatisticsRowMemory: {
+                cell.textLabel.text = @"Memory";
+                cell.detailTextLabel.text = TXFormatBytes(TXCurrentFootprintBytes());
+                break;
+            }
+            default: break;
+        }
     } else if (indexPath.section == TXSettingsSectionTerminal) {
-        cell.textLabel.text = @"Ghostty Configuration";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        switch (indexPath.row) {
+            case TXSettingsTerminalRowGhostty: {
+                cell.textLabel.text = @"Ghostty Configuration";
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
+            case TXSettingsTerminalRowShortcuts: {
+                cell.textLabel.text = @"Shortcuts";
+                NSUInteger count = [TXTerminalShortcut loadShortcuts].count;
+                cell.detailTextLabel.text = count == 0 ? @"None" :
+                    [NSString stringWithFormat:@"%lu %@",
+                        (unsigned long)count, count == 1 ? @"shortcut" : @"shortcuts"];
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                break;
+            }
+            default: break;
+        }
     } else if (indexPath.section == TXSettingsSectionAbout) {
         switch (indexPath.row) {
             case TXSettingsAboutRowAbout: {
@@ -297,9 +385,20 @@ typedef NS_ENUM(NSInteger, TXSettingsAboutRow) {
         }
     } else if (indexPath.section == TXSettingsSectionTerminal) {
         [self rowHapticTap];
-        TXGhosttyConfigViewController *detail = [[TXGhosttyConfigViewController alloc] init];
-        detail.terminalOutput = self.terminalOutput;
-        [self.navigationController pushViewController:detail animated:YES];
+        switch (indexPath.row) {
+            case TXSettingsTerminalRowGhostty: {
+                TXGhosttyConfigViewController *detail = [[TXGhosttyConfigViewController alloc] init];
+                detail.terminalOutput = self.terminalOutput;
+                [self.navigationController pushViewController:detail animated:YES];
+                break;
+            }
+            case TXSettingsTerminalRowShortcuts: {
+                TXShortcutsViewController *shortcuts = [[TXShortcutsViewController alloc] init];
+                [self.navigationController pushViewController:shortcuts animated:YES];
+                break;
+            }
+            default: break;
+        }
     } else if (indexPath.section == TXSettingsSectionAbout) {
         switch (indexPath.row) {
             case TXSettingsAboutRowAbout: {

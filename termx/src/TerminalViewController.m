@@ -4,7 +4,7 @@
 // a scrolling terminal, system monospace font, and the keyboard toolbar
 // above the software keyboard: Ctrl, Alt, Shift, Esc, Tab, More, Backspace,
 // Return, Left, Right and hide-keyboard on the primary row (11 keys, 33 pt);
-// Home, End, PgUp, PgDn, Del, Copy, Paste, Fn, Up and Down on the secondary
+// Home, End, PgUp, PgDn, Del, Copy, Paste, Find, Fn, Up and Down on the secondary
 // row; F1-F12 on a horizontally scrolling Fn row. Alt prefixes ESC to the
 // next input, the standard terminal behaviour (Emacs, tmux, readline).
 // The terminal itself is Ghostty (libghostty) now, not the old hand-
@@ -36,9 +36,12 @@
 #import "TXLogViewController.h"
 #import "TXOpenURLSheetViewController.h"
 #import "TXSettingsViewController.h"
+#import "TXShortcutsViewController.h"
 #import "TXTerminalSessionManager.h"
+#import "TXTerminalShortcut.h"
 #import "TXTheme.h"
 #import <CoreImage/CoreImage.h>
+#import <GameController/GameController.h>
 
 // The sidebar panel is 72% of the screen width, Swipterm's
 // partial-width panel, so the terminal peeks on the right.
@@ -74,6 +77,26 @@ static const CGFloat kTXSidebarWidthFraction = 0.72;
 - (UIImage *)tx_blurredImageFromImage:(UIImage *)image;
 - (BOOL)tx_hapticsEnabled;
 - (void)tx_repositionBootPromptIfNeeded;
+// Find in scrollback (Swipterm's TerminalSearch + FindDock):
+// the bar above the key row, the search it drives, and the
+// recent-query history behind its menu button.
+- (void)tx_buildFindBar;
+- (void)tx_openFind;
+- (void)tx_openFindWithNeedle:(NSString *)needle;
+- (void)tx_openFindWithSelection;
+- (void)tx_closeFind;
+- (void)tx_findSubmit;
+- (void)tx_findNavigateNext;
+- (void)tx_findNavigatePrevious;
+- (void)tx_findNavigateInDirection:(NSInteger)direction;
+- (void)tx_findUpdateCountLabel;
+- (void)tx_findSearchEvent:(TXGhosttySearchEvent)event value:(ssize_t)value needle:(NSString *)needle;
+- (void)tx_findFieldChanged:(UITextField *)field;
+- (NSString *)tx_findNormalizedQuery:(NSString *)text;
+- (NSArray<NSString *> *)tx_findHistory;
+- (void)tx_findAddToHistory:(NSString *)query;
+- (UIMenu *)tx_findHistoryMenu;
+- (void)onFind;
 @end
 
 // The scroll edge fade, drawn directly in drawRect: with the
@@ -178,6 +201,40 @@ static const CGFloat kTXSidebarWidthFraction = 0.72;
     // would route through the delegate's backspace branch as well and
     // send a second DEL for the same keypress.
     if (self.onDeleteBackward) self.onDeleteBackward();
+}
+@end
+
+// The find bar's field. Shift+Return is previous match and Esc
+// dismisses the bar — the field owns these while it is first
+// responder, so they never reach the terminal (Swipterm's
+// FindDock Field does the same). Plain Return is next match, via
+// the controller's textFieldShouldReturn:. The controller owns
+// the blocks; the field only forwards.
+@interface TXFindField : UITextField
+@property (nonatomic, copy) void (^onFindPrevious)(void);
+@property (nonatomic, copy) void (^onFindDismiss)(void);
+@end
+
+@implementation TXFindField
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    if (self.markedTextRange) return @[];
+    UIKeyCommand *shiftReturn = [UIKeyCommand keyCommandWithInput:@"\r"
+                                                     modifierFlags:UIKeyModifierShift
+                                                            action:@selector(tx_findShiftReturn:)];
+    shiftReturn.wantsPriorityOverSystemBehavior = YES;
+    UIKeyCommand *escape = [UIKeyCommand keyCommandWithInput:UIKeyInputEscape
+                                                modifierFlags:0
+                                                       action:@selector(tx_findEscape:)];
+    escape.wantsPriorityOverSystemBehavior = YES;
+    return @[shiftReturn, escape];
+}
+- (void)tx_findShiftReturn:(UIKeyCommand *)command {
+    (void)command;
+    if (self.onFindPrevious) self.onFindPrevious();
+}
+- (void)tx_findEscape:(UIKeyCommand *)command {
+    (void)command;
+    if (self.onFindDismiss) self.onFindDismiss();
 }
 @end
 
@@ -291,6 +348,26 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     CGSize _lastLayoutSize; // last laid-out size, for rotation detection
     BOOL _terminalAXUpdatePending; // coalesced VoiceOver value update scheduled
     UIButton *_copyButton; // secondary-row Copy, kept so onCopyAll can show "Copied"
+    // Find in scrollback: the bar above the key row, the field and
+    // count label in it, the history button whose menu lists
+    // recent queries, and the search state Ghostty reports back.
+    // _findTotal / _findSelected are -1 until Ghostty reports
+    // them (SEARCH_TOTAL / SEARCH_SELECTED); _findNeedle is the
+    // last submitted query; _findPendingDirection is a next/prev
+    // step fired before the total arrived (-1 previous, 0 none,
+    // 1 next); the generations cancel a delayed search / a
+    // delayed "No Results" when a newer edit supersedes it.
+    UIView *_findBar;
+    TXFindField *_findField;
+    UILabel *_findCountLabel;
+    UIButton *_findHistoryButton;
+    BOOL _findVisible;
+    NSString *_findNeedle;
+    NSInteger _findTotal;
+    NSInteger _findSelected;
+    NSInteger _findPendingDirection;
+    NSUInteger _findDelayedSearchGeneration;
+    NSUInteger _findNoResultsGeneration;
     UILabel *_guestStatusLabel; // "Guest stopped/failed" notice over the terminal
     NSUInteger _copyFeedbackGeneration; // Copy taps, so a later tap's "Copied" is not cut short by an earlier tap's timer
     // Multiple windows: the floating top buttons and the sidebar.
@@ -301,6 +378,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // fading into the blur — not the old full-screen panel.
     TXTerminalSessionManager *_sessionManager;
     UIView *_sidebarView; // partial width, slides in from the left
+    UIButton *_sidebarAddButton; // header +, owns the new-window menu
     UIStackView *_sidebarSessionStack; // window cards, rebuilt on change
     UIStackView *_sidebarContentStack; // the session stack: the scroll view's content
     NSLayoutConstraint *_sidebarLeadingConstraint; // -width when closed, 0 open
@@ -393,6 +471,20 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
                                              selector:@selector(terminalThemeDidChange:)
                                                  name:TXTerminalThemeDidChangeNotification
                                                object:nil];
+    // A hardware keyboard hides the on-screen key row (Swipterm's
+    // TerminalSurfaceView returns nil for inputAccessoryView when
+    // a keyboard is coalesced): the physical keys replace it,
+    // and the grid extends to the bottom. Connect/disconnect
+    // reload it; viewDidAppear picks up a keyboard already
+    // attached at launch.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_hardwareKeyboardDidChange:)
+                                                 name:GCKeyboardDidConnectNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_hardwareKeyboardDidChange:)
+                                                 name:GCKeyboardDidDisconnectNotification
+                                               object:nil];
     _keyHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [_keyHaptic prepare];
     _bellHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
@@ -439,6 +531,14 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [strongSelf->_bellHaptic impactOccurred];
         [strongSelf->_bellHaptic prepare];
     };
+    // Find in scrollback: Ghostty reports the search back here
+    // (needle, match total, selected match, end) — see
+    // tx_findSearchEvent:.
+    _output.onSearchEvent = ^(TXGhosttySearchEvent event, ssize_t value, NSString *needle) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf tx_findSearchEvent:event value:value needle:needle];
+    };
     // The grid size changed — a pinch zoom, a rotation, the
     // keyboard showing: push it to the guest, so bash/vim/t3 reflow
     // to the new width instead of laying out for the old one and
@@ -452,6 +552,40 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // gives (cols, rows), the push takes (rows, cols).
     _output.onViewportSizeChange = ^(uint16_t cols, uint16_t rows) {
         [engine pushWinsizeRows:rows cols:cols];
+    };
+    // A guest program wants to read the host clipboard (OSC 52 /
+    // Kitty read): confirm first, instead of silently handing it
+    // the pasteboard (Swipterm asks the same way for a paste that
+    // could run commands). The program name, when Ghostty knows
+    // it, is in the message so the user can tell what is asking.
+    // Allow completes the read with the pasteboard contents; Don't
+    // Allow denies it and the guest gets nothing.
+    TXGhosttyView *output = _output;
+    _output.onClipboardReadRequest = ^(void *request, ghostty_clipboard_request_e kind, NSString *name) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            [output tx_denyClipboardRead:request];
+            return;
+        }
+        NSString *what = (kind == GHOSTTY_CLIPBOARD_REQUEST_KITTY_READ) ? @"Kitty clipboard read" : @"OSC 52 clipboard read";
+        NSString *message;
+        if (name.length > 0) {
+            message = [NSString stringWithFormat:@"%@ (%@) wants to read the clipboard. Allow it to see what is copied?", name, what];
+        } else {
+            message = [NSString stringWithFormat:@"A program in the terminal wants to read the clipboard (%@). Allow it to see what is copied?", what];
+        }
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Allow clipboard read?"
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Don't Allow" style:UIAlertActionStyleCancel handler:^(__kindof UIAlertAction *action) {
+            (void)action;
+            [output tx_denyClipboardRead:request];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Allow" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+            (void)action;
+            [output tx_completeClipboardRead:request];
+        }]];
+        [strongSelf presentViewController:alert animated:YES completion:nil];
     };
     [self.view addSubview:_output];
 
@@ -630,7 +764,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [rows addArrangedSubview:_fnRow];
 
     // Secondary row (hidden until More is toggled): Home End PgUp
-    // PgDn Del Copy Paste Fn Up Down — ten keys. Paste and the
+    // PgDn Del Copy Paste Find Fn Up Down — eleven keys. Paste and the
     // Up/Down arrows moved here from the primary row so the primary
     // row is back to 11 keys at 33 pt (see keyCircleDiameter):
     // Paste and Up/Down are used less often than Left/Right, and
@@ -667,6 +801,13 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     pasteButton.accessibilityHint = @"Pastes the clipboard into the terminal.";
     [pasteButton addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
     [_secondaryRow addArrangedSubview:pasteButton];
+    // Find: opens the find bar (Cmd+F on a hardware keyboard).
+    // The touch entry point for find in scrollback, next to
+    // Copy/Paste — the keys it sits with, not a new row.
+    UIButton *findButton = [self keyButton:@"find"];
+    findButton.accessibilityHint = @"Opens find in scrollback.";
+    [findButton addTarget:self action:@selector(onFind) forControlEvents:UIControlEventTouchUpInside];
+    [_secondaryRow addArrangedSubview:findButton];
     _fnButton = [self keyButton:@"fn"];
     [_fnButton addTarget:self action:@selector(onFn) forControlEvents:UIControlEventTouchUpInside];
     _fnButton.accessibilityHint = @"Shows or hides the function key row.";
@@ -809,6 +950,10 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(onTapTerminal:)];
     [_output addGestureRecognizer:tap];
+
+    // Find in scrollback: the bar above the key row, hidden
+    // until Cmd+F or the Find key opens it.
+    [self tx_buildFindBar];
 
     // Long press to select text: press and hold, and the word
     // under the finger is selected and the edit menu opens with
@@ -1049,8 +1194,18 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [sidebarTitle addGestureRecognizer:sidebarTitleTap];
     UIButton *headerAddButton = [self tx_sidebarCircleButtonWithSymbol:@"plus" action:@selector(onNewSession)];
     headerAddButton.accessibilityLabel = @"New window";
-    headerAddButton.accessibilityHint = @"Opens a new terminal window.";
+    headerAddButton.accessibilityHint = @"Shows new window options, including shortcuts.";
+    // The + opens a menu, not a window directly: New Window, one
+    // row per saved shortcut, and Manage Shortcuts. The target
+    // action stays as the fallback, but showsMenuAsPrimaryAction
+    // means a tap shows the menu instead of firing it. The menu
+    // is rebuilt on every sidebar open (tx_rebuildNewWindowMenu),
+    // so it always lists the current shortcuts. The floating top
+    // + keeps the direct action: it is the fast path.
+    headerAddButton.showsMenuAsPrimaryAction = YES;
+    headerAddButton.menu = [self tx_newWindowMenu];
     [_sidebarView addSubview:headerAddButton];
+    _sidebarAddButton = headerAddButton;
     UIButton *headerCloseButton = [self tx_sidebarCircleButtonWithSymbol:@"chevron.right.2" action:@selector(onSidebarCollapse)];
     headerCloseButton.accessibilityLabel = @"Hide sidebar";
     headerCloseButton.accessibilityHint = @"Closes the sidebar.";
@@ -1094,6 +1249,15 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     gearButton.accessibilityLabel = @"Settings";
     gearButton.accessibilityHint = @"Opens Settings.";
     [bottomControls addSubview:gearButton];
+    // Shut Down: a power button beside Settings (Swipterm's sidebar
+    // footer). It stops the guest; the app stays on the startup
+    // screen afterwards, it does not quit (unlike Swipterm, which
+    // exits the process — TermX keeps the app alive so the guest
+    // can be started again).
+    UIButton *powerButton = [self tx_sidebarCircleButtonWithSymbol:@"power" action:@selector(onShutDownGuest)];
+    powerButton.accessibilityLabel = @"Shut Down";
+    powerButton.accessibilityHint = @"Stops the Linux guest.";
+    [bottomControls addSubview:powerButton];
     // Files: a dark glass pill with a folder icon and a "Files"
     // label. It opens the TermX folder in Files.
     UIButton *filesButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1167,7 +1331,11 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [gearButton.centerYAnchor constraintEqualToAnchor:bottomControls.centerYAnchor],
         [gearButton.widthAnchor constraintEqualToConstant:44],
         [gearButton.heightAnchor constraintEqualToConstant:44],
-        [filesButton.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:8],
+        [powerButton.leadingAnchor constraintEqualToAnchor:gearButton.trailingAnchor constant:8],
+        [powerButton.centerYAnchor constraintEqualToAnchor:bottomControls.centerYAnchor],
+        [powerButton.widthAnchor constraintEqualToConstant:44],
+        [powerButton.heightAnchor constraintEqualToConstant:44],
+        [filesButton.leadingAnchor constraintEqualToAnchor:powerButton.trailingAnchor constant:8],
         [filesButton.trailingAnchor constraintEqualToAnchor:bottomControls.trailingAnchor],
         [filesButton.centerYAnchor constraintEqualToAnchor:bottomControls.centerYAnchor],
         [filesButton.heightAnchor constraintEqualToConstant:52],
@@ -1534,6 +1702,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // root view re-derive from the file Ghostty loaded.
     [self tx_applyThemeToChrome];
     [self tx_updateTerminalAccessibilityValue];
+    // A hardware keyboard already attached at launch: hide the
+    // key row now (connect notifications only fire on change).
+    [self tx_updateKeyRowForHardwareKeyboard];
     // Edge fade frames, for diagnosis: the fades are drawn in
     // drawRect now (the image versions failed four times in
     // different ways), so if they still do not show, the log
@@ -1683,6 +1854,7 @@ static NSString *TXKeyAccessibilityLabel(NSString *title) {
     if ([title isEqualToString:@"more"]) return @"More keys";
     if ([title isEqualToString:@"paste"]) return @"Paste";
     if ([title isEqualToString:@"copy"]) return @"Copy all";
+    if ([title isEqualToString:@"find"]) return @"Find";
     if ([title isEqualToString:@"fn"]) return @"Function keys";
     if ([title isEqualToString:@"home"]) return @"Home";
     if ([title isEqualToString:@"end"]) return @"End";
@@ -1706,6 +1878,9 @@ static UIImage *TXKeyIconForTitle(NSString *title) {
     }
     if ([title isEqualToString:@"copy"]) {
         return [UIImage systemImageNamed:@"doc.on.doc" withConfiguration:sym];
+    }
+    if ([title isEqualToString:@"find"]) {
+        return [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:sym];
     }
     if ([title isEqualToString:@"paste"]) {
         // The Font Awesome solid clipboard icon, at the user's
@@ -1736,7 +1911,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // The key circle diameter: the largest uniform circle that fits
 // the widest row — 11 keys on the primary row (the secondary has
-// 10, the Fn row scrolls). The toolbar is 8 pt in from each screen
+// 11 too, the Fn row scrolls). The toolbar is 8 pt in from each screen
 // edge, the rows have 4 pt insets, the gaps are 4 pt:
 // (portrait width - 16 - 8 - 40) / 11. On a 430 pt screen that is
 // 33 pt, back above the 28 pt iOS minimum. Computed from the
@@ -2184,6 +2359,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         // Rebuilding here also covers a list built before the
         // first session existed.
         [self rebuildSidebarSessions];
+        [self tx_rebuildNewWindowMenu];
         _sidebarScrollView.contentOffset = CGPointZero;
         [self.view layoutIfNeeded];
         [self tx_logSidebarState:@"open"];
@@ -2446,6 +2622,90 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (started && _sidebarVisible) [self setSidebarVisible:NO animated:YES];
 }
 
+// The sidebar header +'s menu: New Window, one row per saved
+// shortcut, and Manage Shortcuts. Built fresh each time the
+// sidebar opens, so it always lists the current shortcuts.
+- (UIMenu *)tx_newWindowMenu {
+    __weak typeof(self) weakSelf = self;
+    UIAction *newWindow = [UIAction actionWithTitle:@"New Window"
+                                              image:[UIImage systemImageNamed:@"plus"]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction *action) {
+        (void)action;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf onNewSession];
+    }];
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObject:newWindow];
+    NSArray<TXTerminalShortcut *> *shortcuts = [TXTerminalShortcut loadShortcuts];
+    if (shortcuts.count) {
+        NSMutableArray<UIAction *> *shortcutActions =
+            [NSMutableArray arrayWithCapacity:shortcuts.count];
+        for (TXTerminalShortcut *shortcut in shortcuts) {
+            UIAction *run = [UIAction actionWithTitle:shortcut.name
+                                                image:[UIImage systemImageNamed:[shortcut symbolName]]
+                                           identifier:nil
+                                              handler:^(__kindof UIAction *action) {
+                (void)action;
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf tx_runShortcut:shortcut];
+            }];
+            [shortcutActions addObject:run];
+        }
+        [children addObject:[UIMenu menuWithTitle:@""
+                                             image:nil
+                                        identifier:nil
+                                           options:UIMenuOptionsDisplayInline
+                                          children:shortcutActions]];
+    }
+    UIAction *manage = [UIAction actionWithTitle:@"Manage Shortcuts"
+                                           image:[UIImage systemImageNamed:@"list.bullet"]
+                                      identifier:nil
+                                         handler:^(__kindof UIAction *action) {
+        (void)action;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf onManageShortcuts];
+    }];
+    [children addObject:[UIMenu menuWithTitle:@""
+                                         image:nil
+                                    identifier:nil
+                                       options:UIMenuOptionsDisplayInline
+                                      children:@[manage]]];
+    return [UIMenu menuWithTitle:@"" children:children];
+}
+
+- (void)tx_rebuildNewWindowMenu {
+    if (!_sidebarAddButton) return;
+    _sidebarAddButton.menu = [self tx_newWindowMenu];
+}
+
+// A shortcut row: open a new window and run the shortcut in it.
+// The manager types the command only once the new window is
+// observed at a prompt; createSessionWithShortcut returns NO
+// when it no-ops, and the user stays in the sidebar then, the
+// same as onNewSession.
+- (void)tx_runShortcut:(TXTerminalShortcut *)shortcut {
+    [self chromeMediumHaptic];
+    [self tx_cancelPaste];
+    BOOL started = [_sessionManager createSessionWithShortcut:shortcut];
+    if (started && _sidebarVisible) [self setSidebarVisible:NO animated:YES];
+}
+
+// Manage Shortcuts from the + menu: the same list Settings
+// shows, modally with its own Done button. The sidebar closes
+// first, the way onOpenSettings closes it before presenting.
+- (void)onManageShortcuts {
+    [self chromeLightHaptic];
+    TXShortcutsViewController *shortcuts = [[TXShortcutsViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:shortcuts];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self setSidebarVisible:NO animated:NO];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
 // The header title opens About, the way the old profile row did:
 // About as the root of a full-screen nav controller, with a Done
 // button (the Startup screen's aboutTapped pattern — About has
@@ -2493,6 +2753,32 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [self setSidebarVisible:NO animated:NO];
     [self presentViewController:nav animated:YES completion:nil];
+}
+
+// Shut Down: stop the guest from the sidebar footer (Swipterm's
+// sidebar footer has the same button). A confirmation first —
+// this is destructive in the sense that the terminal goes away —
+// then stopGuest; the app stays on the startup screen afterwards
+// so the guest can be started again. It does NOT quit the app
+// (Swipterm exits the process; TermX keeps the app alive, which
+// also fits the LiveContainer/SideStore launch model). The
+// Stopped-state handling already returns the user to the startup
+// screen, so no new navigation work is needed here.
+- (void)onShutDownGuest {
+    [self chromeLightHaptic];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Shut Down TermX?"
+                                                                   message:@"This stops the Linux guest. You can start it again from the startup screen."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Shut Down" style:UIAlertActionStyleDestructive handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf setSidebarVisible:NO animated:NO];
+        [strongSelf->_engine stopGuest];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // Files: open the Files app at this app's Documents folder, which
@@ -2643,6 +2929,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         config.baseForegroundColor = fg;
         _addButton.configuration = config;
     }
+    // Find bar: the field's text follows the chrome foreground
+    // (the bar's buttons are in _keyButtons, so the loop above
+    // re-tints them).
+    if (_findField) _findField.textColor = fg;
     [self tx_updateEdgeFadeColors];
     [self setNeedsStatusBarAppearanceUpdate];
 }
@@ -2877,6 +3167,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)onPaste {
     if (_pasteInFlight) return; // a paste is already running
     NSString *text = [UIPasteboard generalPasteboard].string;
+    // A copied link often lands as a URL with no string: paste
+    // the URL text instead of refusing. (The menu gates on the
+    // same check, so the two agree.)
+    if (text.length == 0) text = [UIPasteboard generalPasteboard].URL.absoluteString;
     if (text.length == 0) return;
     if (![self tx_engineAcceptsInput]) {
         [self tx_showInputDroppedFeedback];
@@ -3065,12 +3359,15 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // presents the menu wherever it is told to.
 
 // Show the edit menu at the point, with Copy when there is a
-// selection and Paste when the pasteboard holds a string. Nothing
-// to offer means no menu at all.
+// selection and Paste when the pasteboard holds pastable text.
+// A copied link counts too: it often lands as a URL with no
+// string, and onPaste falls back to the URL text. Nothing to
+// offer means no menu at all.
 - (void)tx_showSelectionMenuAtPoint:(CGPoint)point {
     BOOL hasSelection = [_output hasSelection];
-    NSString *pasteboardString = [UIPasteboard generalPasteboard].string;
-    BOOL hasPaste = pasteboardString != nil && pasteboardString.length > 0;
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+    NSString *pasteboardString = pasteboard.string;
+    BOOL hasPaste = (pasteboardString != nil && pasteboardString.length > 0) || (pasteboard.URL != nil);
     if (!hasSelection && !hasPaste) return;
     // Clamp the anchor: a menu at the lift point can sit under the
     // key row or the keyboard, or off the top under the status bar.
@@ -3237,6 +3534,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         [actions addObject:copy];
     }
     NSString *pasteboardString = [UIPasteboard generalPasteboard].string;
+    if (pasteboardString.length == 0) pasteboardString = [UIPasteboard generalPasteboard].URL.absoluteString;
     if (pasteboardString != nil && pasteboardString.length > 0) {
         UIAction *paste = [UIAction actionWithTitle:@"Paste"
                                               image:[UIImage systemImageNamed:@"doc.on.clipboard"]
@@ -3398,8 +3696,21 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // moves, the inset follows, the surface resizes with it). The
     // setter no-ops when the size is unchanged.
     if (_toolbar) {
-        CGFloat toolbarTop = CGRectGetMinY(_toolbar.frame);
-        CGFloat inset = MAX(0, self.view.bounds.size.height - toolbarTop);
+        // With a hardware keyboard attached the key row is hidden
+        // (tx_updateKeyRowForHardwareKeyboard), so the grid runs to
+        // the safe-area bottom instead of stopping above a bar that
+        // is not there — the prompt sits above the home indicator,
+        // not under it, and not floating mid-screen above a gap.
+        // With the find bar open the grid ends at the bar instead:
+        // it sits above the key row, and the prompt stays readable
+        // above it the same way.
+        CGFloat inset;
+        if (_toolbar.hidden && !_findVisible) {
+            inset = self.view.safeAreaInsets.bottom;
+        } else {
+            CGFloat topEdge = _findVisible ? CGRectGetMinY(_findBar.frame) : CGRectGetMinY(_toolbar.frame);
+            inset = MAX(0, self.view.bounds.size.height - topEdge);
+        }
         _output.surfaceBottomInset = inset;
     }
     if (!_sidebarVisible && _sidebarLeadingConstraint) {
@@ -3531,7 +3842,12 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // the command never runs. Send Ghostty's Enter and keep the
 // keyboard up.
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    (void)textField;
+    if (textField == _findField) {
+        // Return in the find bar is next match, not an Enter
+        // to the guest.
+        [self tx_findNavigateNext];
+        return NO;
+    }
     [self tx_sendEnter];
     return NO;
 }
@@ -3593,6 +3909,12 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range
     replacementString:(NSString *)string {
+    if (textField == _findField) {
+        // The find field holds real text: the query. The NO
+        // below is for the hidden input field only, which must
+        // stay empty so every keystroke routes to the guest.
+        return YES;
+    }
     if (![self tx_engineAcceptsInput]) {
         [self tx_showInputDroppedFeedback];
         return NO;
@@ -3686,6 +4008,442 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     return 0;
 }
 
+#pragma mark - Find in scrollback
+
+// The find bar: a glass pill above the key row, Swipterm's
+// FindDock shape in UIKit — history menu, field, match count,
+// prev/next, close. It rides with the toolbar (anchored to its
+// top), so it follows the keyboard, and the grid ends above it
+// while it is open (see viewDidLayoutSubviews). Hidden until
+// Cmd+F or the Find key opens it. The search itself is Ghostty's:
+// "search:<needle>" starts it, "navigate_search:next/previous"
+// step through matches, "end_search" clears it, and Ghostty
+// reports the match total and the selected match back through
+// onSearchEvent — the count is real, from Ghostty, not counted
+// here. History is 10 recent queries (3+ chars) in
+// NSUserDefaults, Swipterm's FindHistory shape.
+static NSString * const kTXFindHistoryDefaultsKey = @"TXFindHistory";
+static const NSInteger kTXFindHistoryCapacity = 10;
+static const NSInteger kTXFindHistoryMinimumLength = 3;
+static const NSInteger kTXFindMaximumQueryLength = 512;
+
+- (void)tx_buildFindBar {
+    _findTotal = -1;
+    _findSelected = -1;
+    _findNeedle = @"";
+    UIView *bar = [[UIView alloc] init];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.layer.cornerRadius = 22;
+    bar.clipsToBounds = YES;
+    bar.hidden = YES;
+    bar.isAccessibilityElement = NO;
+    [self.view addSubview:bar];
+    _findBar = bar;
+    UIVisualEffectView *glass = TXLiquidGlassEffectView();
+    glass.userInteractionEnabled = NO;
+    [bar addSubview:glass];
+    UIStackView *row = [[UIStackView alloc] init];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 4;
+    row.alignment = UIStackViewAlignmentCenter;
+    [bar addSubview:row];
+    // Plain icons on the bar's glass, like the keys on the
+    // toolbar's glass: a glass button inside a glass container
+    // doubles the ring. They join _keyButtons so a theme change
+    // re-tints them with the rest of the chrome.
+    UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration
+        configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
+    UIButton *(^barButton)(NSString *, NSString *) = ^UIButton *(NSString *symbol, NSString *label) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+        config.image = [UIImage systemImageNamed:symbol withConfiguration:sym];
+        config.baseForegroundColor = [self tx_chromeForegroundColor];
+        config.contentInsets = NSDirectionalEdgeInsetsZero;
+        b.configuration = config;
+        b.accessibilityLabel = label;
+        [NSLayoutConstraint activateConstraints:@[
+            [b.widthAnchor constraintEqualToConstant:36],
+            [b.heightAnchor constraintEqualToConstant:36],
+        ]];
+        if (!self->_keyButtons) self->_keyButtons = [NSMutableArray array];
+        [self->_keyButtons addObject:b];
+        return b;
+    };
+    // Recent searches: a magnifier opening a menu of the last
+    // queries (Swipterm's FindHistoryMenu).
+    UIButton *history = barButton(@"magnifyingglass", @"Recent Searches");
+    history.accessibilityHint = @"Shows recent find queries.";
+    history.showsMenuAsPrimaryAction = YES;
+    history.menu = [self tx_findHistoryMenu];
+    [row addArrangedSubview:history];
+    _findHistoryButton = history;
+    __weak typeof(self) weakSelf = self;
+    TXFindField *field = [[TXFindField alloc] init];
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    field.borderStyle = UITextBorderStyleNone;
+    field.font = [UIFont systemFontOfSize:17];
+    field.textColor = [self tx_chromeForegroundColor];
+    field.placeholder = @"Find";
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.spellCheckingType = UITextSpellCheckingTypeNo;
+    field.smartDashesType = UITextSmartDashesTypeNo;
+    field.smartQuotesType = UITextSmartQuotesTypeNo;
+    field.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    field.keyboardType = UIKeyboardTypeASCIICapable;
+    field.returnKeyType = UIReturnKeySearch;
+    field.enablesReturnKeyAutomatically = YES;
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.delegate = self;
+    field.accessibilityLabel = @"Find";
+    field.onFindPrevious = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf tx_findNavigatePrevious];
+    };
+    field.onFindDismiss = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf tx_closeFind];
+    };
+    [field setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [field setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [field addTarget:self action:@selector(tx_findFieldChanged:) forControlEvents:UIControlEventEditingChanged];
+    [row addArrangedSubview:field];
+    _findField = field;
+    // Match count, "3/12" once Ghostty reports a selection,
+    // "12" before that, "No Results" after a short delay when
+    // there are none (Swipterm's FindStatus).
+    UILabel *count = [[UILabel alloc] init];
+    count.translatesAutoresizingMaskIntoConstraints = NO;
+    count.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    count.textColor = [UIColor secondaryLabelColor];
+    count.text = @"";
+    [count setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [count setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [row addArrangedSubview:count];
+    _findCountLabel = count;
+    // Stepper: up is next (older, further back in the
+    // scrollback), down is previous (newer) — Swipterm's
+    // FindStepper, same chevrons, same directions.
+    UIButton *next = barButton(@"chevron.up", @"Find Next");
+    [next addTarget:self action:@selector(tx_findNavigateNext) forControlEvents:UIControlEventTouchUpInside];
+    [row addArrangedSubview:next];
+    UIButton *previous = barButton(@"chevron.down", @"Find Previous");
+    [previous addTarget:self action:@selector(tx_findNavigatePrevious) forControlEvents:UIControlEventTouchUpInside];
+    [row addArrangedSubview:previous];
+    UIButton *close = barButton(@"xmark", @"Close Find");
+    [close addTarget:self action:@selector(tx_closeFind) forControlEvents:UIControlEventTouchUpInside];
+    [row addArrangedSubview:close];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [glass.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [row.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
+        [row.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
+        [row.topAnchor constraintEqualToAnchor:bar.topAnchor constant:4],
+        [row.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-4],
+        [bar.bottomAnchor constraintEqualToAnchor:_toolbar.topAnchor constant:-8],
+        [bar.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [bar.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:8],
+        [bar.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-8],
+        [bar.heightAnchor constraintEqualToConstant:44],
+    ]];
+    NSLayoutConstraint *barWidth = [bar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor constant:-16];
+    barWidth.priority = UILayoutPriorityDefaultHigh;
+    barWidth.active = YES;
+    NSLayoutConstraint *barMaxWidth = [bar.widthAnchor constraintLessThanOrEqualToConstant:470];
+    barMaxWidth.active = YES;
+}
+
+// The Find key on the secondary row.
+- (void)onFind {
+    [self tx_openFind];
+}
+
+- (void)tx_openFind {
+    [self tx_openFindWithNeedle:nil];
+}
+
+- (void)tx_openFindWithNeedle:(NSString *)needle {
+    if (!_findBar) return;
+    BOOL wasVisible = _findVisible;
+    _findVisible = YES;
+    _findBar.hidden = NO;
+    if (needle.length > 0) {
+        _findField.text = [self tx_findNormalizedQuery:needle];
+    } else if (_findField.text.length == 0) {
+        // Reopening with no query: prefill the most recent one,
+        // Swipterm's present().
+        NSArray<NSString *> *history = [self tx_findHistory];
+        if (history.count > 0) _findField.text = history[0];
+    }
+    _findHistoryButton.menu = [self tx_findHistoryMenu];
+    if (!wasVisible) {
+        // The grid shortens to end above the bar (see
+        // viewDidLayoutSubviews); lay out now so the prompt
+        // moves at once instead of on the next frame.
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    }
+    // A prefilled query that is not the live search yet starts
+    // searching at once, so the bar never opens showing a stale
+    // count for a different query.
+    if (![_findField.text isEqualToString:_findNeedle]) [self tx_findSubmit];
+    [_findField becomeFirstResponder];
+    [_findField selectAll:nil];
+}
+
+// Cmd+E: open find with the current selection as the query.
+- (void)tx_openFindWithSelection {
+    NSString *selection = nil;
+    if ([_output hasSelection]) selection = [_output selectedText];
+    if (selection.length == 0) {
+        [self tx_openFind];
+        return;
+    }
+    [self tx_openFindWithNeedle:selection];
+}
+
+- (void)tx_closeFind {
+    if (!_findVisible) return;
+    _findVisible = NO;
+    _findBar.hidden = YES;
+    _findDelayedSearchGeneration++;
+    _findNoResultsGeneration++;
+    _findNeedle = @"";
+    _findTotal = -1;
+    _findSelected = -1;
+    _findPendingDirection = 0;
+    _findCountLabel.text = @"";
+    // Set _findVisible NO before end_search, so the END_SEARCH
+    // event Ghostty fires back is a no-op instead of a loop.
+    [_output endSearch];
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [_input becomeFirstResponder];
+}
+
+// Ghostty's search report, on the main thread (see
+// TXGhosttyAction). Total/selected are the real counts from the
+// terminal's pages, including the scrollback.
+- (void)tx_findSearchEvent:(TXGhosttySearchEvent)event value:(ssize_t)value needle:(NSString *)needle {
+    switch (event) {
+        case TXGhosttySearchEventStarted: {
+            // A search Ghostty started on its own (a keybinding
+            // in the guest config): show the bar with its needle.
+            // Our own submits echo back here too, with the needle
+            // already live — those are ignored, or every submit
+            // would re-submit itself.
+            if (needle.length == 0) break;
+            NSString *live = [self tx_findNormalizedQuery:needle];
+            if ([live caseInsensitiveCompare:_findNeedle] == NSOrderedSame) break;
+            _findField.text = live;
+            // tx_openFind submits the prefilled needle itself.
+            [self tx_openFind];
+            break;
+        }
+        case TXGhosttySearchEventEnded:
+            if (_findVisible) [self tx_closeFind];
+            break;
+        case TXGhosttySearchEventTotal:
+            _findTotal = (NSInteger)value;
+            if (_findTotal > 0 && _findPendingDirection != 0) {
+                NSInteger direction = _findPendingDirection;
+                _findPendingDirection = 0;
+                if (direction > 0) [_output navigateSearchNext];
+                else [_output navigateSearchPrevious];
+            }
+            [self tx_findUpdateCountLabel];
+            break;
+        case TXGhosttySearchEventSelected:
+            _findSelected = (NSInteger)value;
+            _findPendingDirection = 0;
+            [self tx_findUpdateCountLabel];
+            break;
+    }
+}
+
+// Submit the field's query to Ghostty. An empty query clears
+// the search. The field's text is re-read here, not cached, so
+// a delayed search (see tx_findFieldChanged:) always sends
+// what is on screen now.
+- (void)tx_findSubmit {
+    NSString *query = [self tx_findNormalizedQuery:_findField.text];
+    if (![query isEqualToString:_findField.text]) _findField.text = query;
+    _findNeedle = query;
+    _findDelayedSearchGeneration++;
+    _findTotal = -1;
+    _findSelected = -1;
+    _findPendingDirection = 0;
+    _findNoResultsGeneration++;
+    _findCountLabel.text = @"";
+    if (query.length >= kTXFindHistoryMinimumLength) [self tx_findAddToHistory:query];
+    [_output startSearch:query];
+}
+
+// Typing in the field: Swipterm's pacer — a short query waits
+// 0.5 s for more typing before searching (a 1-2 char search over
+// the whole scrollback on every keystroke is the expensive
+// case); 3+ chars search at once, and clearing the field clears
+// the search at once.
+- (void)tx_findFieldChanged:(UITextField *)field {
+    NSString *query = [self tx_findNormalizedQuery:field.text];
+    if ([query isEqualToString:_findNeedle]) return;
+    _findDelayedSearchGeneration++;
+    if (query.length == 0) {
+        [self tx_findSubmit];
+        return;
+    }
+    if (query.length < 3) {
+        NSUInteger generation = _findDelayedSearchGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || generation != strongSelf->_findDelayedSearchGeneration) return;
+            if (!strongSelf->_findVisible) return;
+            [strongSelf tx_findSubmit];
+        });
+        return;
+    }
+    [self tx_findSubmit];
+}
+
+- (void)tx_findNavigateNext {
+    [self tx_findNavigateInDirection:1];
+}
+
+- (void)tx_findNavigatePrevious {
+    [self tx_findNavigateInDirection:-1];
+}
+
+// Step through the matches. If the field changed since the last
+// submit, search first and step once the total arrives; if the
+// total has not arrived yet, the step waits the same way.
+- (void)tx_findNavigateInDirection:(NSInteger)direction {
+    if (!_findVisible) {
+        [self tx_openFind];
+        if (_findNeedle.length == 0) return;
+    }
+    NSString *query = [self tx_findNormalizedQuery:_findField.text];
+    if (![query isEqualToString:_findNeedle]) {
+        // Submit first (it clears any pending step), then queue
+        // the step behind it: it fires once the total arrives.
+        [self tx_findSubmit];
+        _findPendingDirection = direction;
+        return;
+    }
+    if (_findNeedle.length == 0) return;
+    if (_findTotal > 0) {
+        if (direction > 0) [_output navigateSearchNext];
+        else [_output navigateSearchPrevious];
+    } else if (_findTotal == -1) {
+        _findPendingDirection = direction;
+    }
+    // Total 0: no matches, nothing to step to.
+}
+
+- (void)tx_findUpdateCountLabel {
+    if (!_findVisible) return;
+    if (_findTotal > 0) {
+        if (_findSelected >= 0) {
+            // Ghostty's selected index is 0-based; the bar
+            // shows 1-based, Swipterm's FindStatus.
+            _findCountLabel.text = [NSString stringWithFormat:@"%ld/%ld",
+                (long)(_findSelected + 1), (long)_findTotal];
+        } else {
+            _findCountLabel.text = [NSString stringWithFormat:@"%ld", (long)_findTotal];
+        }
+        return;
+    }
+    if (_findTotal == 0) {
+        // "No Results" after Swipterm's 0.4 s delay, so a slow
+        // first count does not flash it while typing.
+        _findNoResultsGeneration++;
+        NSUInteger generation = _findNoResultsGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || generation != strongSelf->_findNoResultsGeneration) return;
+            if (!strongSelf->_findVisible || strongSelf->_findTotal != 0) return;
+            strongSelf->_findCountLabel.text = @"No Results";
+        });
+        return;
+    }
+    _findCountLabel.text = @"";
+}
+
+// First line only, control characters stripped, 512 chars max —
+// Swipterm's normalized().
+- (NSString *)tx_findNormalizedQuery:(NSString *)text {
+    if (!text) return @"";
+    NSString *line = [[text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] firstObject] ?: @"";
+    NSCharacterSet *control = [NSCharacterSet controlCharacterSet];
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < line.length; i++) {
+        unichar c = [line characterAtIndex:i];
+        if (![control characterIsMember:c]) [out appendFormat:@"%C", c];
+    }
+    if (out.length > kTXFindMaximumQueryLength) return [out substringToIndex:kTXFindMaximumQueryLength];
+    return [out copy];
+}
+
+- (NSArray<NSString *> *)tx_findHistory {
+    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:kTXFindHistoryDefaultsKey];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (id item in stored) {
+        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) [out addObject:item];
+    }
+    return [out copy];
+}
+
+- (void)tx_findAddToHistory:(NSString *)query {
+    if (query.length < kTXFindHistoryMinimumLength) return;
+    NSMutableArray<NSString *> *history = [[self tx_findHistory] mutableCopy];
+    [history removeObject:query];
+    [history insertObject:query atIndex:0];
+    while (history.count > kTXFindHistoryCapacity) [history removeLastObject];
+    [[NSUserDefaults standardUserDefaults] setObject:history forKey:kTXFindHistoryDefaultsKey];
+}
+
+- (UIMenu *)tx_findHistoryMenu {
+    NSArray<NSString *> *history = [self tx_findHistory];
+    NSMutableArray<UIMenuElement *> *elements = [NSMutableArray array];
+    if (history.count == 0) {
+        UIAction *none = [UIAction actionWithTitle:@"No Recent Searches" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+        }];
+        none.attributes = UIMenuElementAttributesDisabled;
+        [elements addObject:none];
+    } else {
+        for (NSString *query in history) {
+            __weak typeof(self) weakSelf = self;
+            UIAction *action = [UIAction actionWithTitle:query image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                (void)action;
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_findField.text = query;
+                [strongSelf tx_findSubmit];
+                strongSelf->_findHistoryButton.menu = [strongSelf tx_findHistoryMenu];
+                [strongSelf->_findField becomeFirstResponder];
+            }];
+            [elements addObject:action];
+        }
+        __weak typeof(self) weakSelf = self;
+        UIAction *clear = [UIAction actionWithTitle:@"Clear Recent Searches" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:kTXFindHistoryDefaultsKey];
+            strongSelf->_findHistoryButton.menu = [strongSelf tx_findHistoryMenu];
+        }];
+        clear.attributes = UIMenuElementAttributesDestructive;
+        [elements addObject:clear];
+    }
+    return [UIMenu menuWithTitle:@"Recent Searches" children:elements];
+}
+
 #pragma mark - Hardware keyboard
 
 // Hardware-keyboard commands (arrows, Esc, Tab, F1-F12,
@@ -3729,6 +4487,52 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
                                                  modifierFlags:(UIKeyModifierControl | UIKeyModifierShift)
                                                         action:@selector(tx_hardwareKeyCommand:)]];
     }
+    // Command-key app shortcuts (Swipterm's TerminalKeyboardShortcuts):
+    // Cmd-T new window, Cmd-W close, Cmd-Shift-[ / ] prev/next, Cmd-1..9
+    // select by index, Cmd-, settings, Cmd-F/E/G find in scrollback.
+    // These run on a separate action from tx_hardwareKeyCommand:
+    // so they never reach the guest — a Cmd key is not consumed by
+    // the Ghostty surface, and sending one there would leak an app
+    // command into the shell. Cmd-C/V/A are deliberately NOT here:
+    // the hidden input field owns them (copy / paste / select all)
+    // and the responder chain reaches it first.
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"t"
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"w"
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"["
+                                             modifierFlags:(UIKeyModifierCommand | UIKeyModifierShift)
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"]"
+                                             modifierFlags:(UIKeyModifierCommand | UIKeyModifierShift)
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@","
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    // Find in scrollback: Cmd-F opens the bar, Cmd-E opens it
+    // with the selection, Cmd-G next match, Cmd-Shift-G previous.
+    // The "G" input is the shifted key, the way the Ctrl loop
+    // above pairs uppercase letters with Shift.
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"f"
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"e"
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"g"
+                                             modifierFlags:UIKeyModifierCommand
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    [commands addObject:[UIKeyCommand keyCommandWithInput:@"G"
+                                             modifierFlags:(UIKeyModifierCommand | UIKeyModifierShift)
+                                                    action:@selector(tx_commandKeyCommand:)]];
+    for (unichar c = '1'; c <= '9'; c++) {
+        NSString *digit = [NSString stringWithFormat:@"%C", c];
+        [commands addObject:[UIKeyCommand keyCommandWithInput:digit
+                                                 modifierFlags:UIKeyModifierCommand
+                                                        action:@selector(tx_commandKeyCommand:)]];
+    }
     _hardwareKeyCommands = [commands copy];
     return _hardwareKeyCommands;
 }
@@ -3740,6 +4544,14 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // already sends it (deduped with the "\n" branch).
 - (void)tx_hardwareKeyCommand:(UIKeyCommand *)command {
     NSString *input = command.input;
+    if ([input isEqualToString:UIKeyInputEscape] && _findVisible) {
+        // Esc with the find bar open dismisses the bar; it never
+        // reaches the guest. The field's own Esc does the same
+        // while it is first responder; this is the path when it
+        // is not.
+        [self tx_closeFind];
+        return;
+    }
     ghostty_input_key_e key = GHOSTTY_KEY_UNIDENTIFIED;
     if ([input isEqualToString:UIKeyInputUpArrow]) key = GHOSTTY_KEY_ARROW_UP;
     else if ([input isEqualToString:UIKeyInputDownArrow]) key = GHOSTTY_KEY_ARROW_DOWN;
@@ -3764,6 +4576,65 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self tx_sendGhosttyKey:key mods:mods withFeedback:YES];
 }
 
+// Command-key app shortcuts (Swipterm's TerminalKeyboardShortcuts).
+// These are app commands, not guest input: they never reach the
+// terminal. Cmd-T opens a new window, Cmd-W closes the current one
+// (the manager no-ops on the last), Cmd-Shift-[ / ] move to the
+// previous / next window with wrap-around, Cmd-1..9 select a
+// window by index, Cmd-, opens Settings, Cmd-F opens find,
+// Cmd-E opens find with the selection, Cmd-G / Cmd-Shift-G step
+// through the matches.
+- (void)tx_commandKeyCommand:(UIKeyCommand *)command {
+    NSString *input = command.input;
+    UIKeyModifierFlags flags = command.modifierFlags;
+    if ((flags & UIKeyModifierCommand) == 0) return;
+    if ([input isEqualToString:@"f"]) {
+        [self tx_openFind];
+        return;
+    }
+    if ([input isEqualToString:@"e"]) {
+        [self tx_openFindWithSelection];
+        return;
+    }
+    if ([input isEqualToString:@"g"]) {
+        [self tx_findNavigateNext];
+        return;
+    }
+    if ([input isEqualToString:@"G"]) {
+        [self tx_findNavigatePrevious];
+        return;
+    }
+    if ([input isEqualToString:@"t"]) {
+        [self onNewSession];
+        return;
+    }
+    if ([input isEqualToString:@"w"]) {
+        [_sessionManager closeSessionAtIndex:_sessionManager.currentIndex];
+        return;
+    }
+    if ([input isEqualToString:@"["] && (flags & UIKeyModifierShift)) {
+        [_sessionManager selectAdjacentSessionWithOffset:-1];
+        return;
+    }
+    if ([input isEqualToString:@"]"] && (flags & UIKeyModifierShift)) {
+        [_sessionManager selectAdjacentSessionWithOffset:1];
+        return;
+    }
+    if ([input isEqualToString:@","]) {
+        [self onOpenSettings];
+        return;
+    }
+    if (input.length == 1) {
+        unichar c = [input characterAtIndex:0];
+        if (c >= '1' && c <= '9') {
+            NSUInteger index = (NSUInteger)(c - '1');
+            if (index < _sessionManager.sessions.count) {
+                [_sessionManager switchToSessionAtIndex:index];
+            }
+        }
+    }
+}
+
 // Esc on a hardware keyboard also arrives as a press: catch it
 // here (UIKeyCommand covers it too, but a press that the command
 // system does not deliver still has to reach the guest). Any other
@@ -3771,11 +4642,40 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     for (UIPress *press in presses) {
         if (press.key && press.key.keyCode == UIKeyboardHIDUsageKeyboardEscape) {
+            if (_findVisible) {
+                [self tx_closeFind];
+                return;
+            }
             [self sendGhosttyKey:GHOSTTY_KEY_ESCAPE];
             return;
         }
     }
     [super pressesBegan:presses withEvent:event];
+}
+
+// A hardware keyboard connected or disconnected: hide or show
+// the on-screen key row. Swipterm hides its input accessory view
+// the same way (GCKeyboard.coalesced != nil). The physical keys
+// replace the row — Ctrl/Alt/Shift are real keys there, and the
+// Cmd shortcuts in keyCommands cover new/close/switch — so the
+// row is redundant while one is attached, and the grid extends to
+// the bottom (the inset follows in viewDidLayoutSubviews). The
+// toolbar's hidden state is the single source: viewDidLayoutSubviews
+// reads it, so no separate inset bookkeeping is needed. Called on
+// connect/disconnect and from viewDidAppear for a keyboard already
+// attached at launch.
+- (void)tx_hardwareKeyboardDidChange:(NSNotification *)note {
+    (void)note;
+    [self tx_updateKeyRowForHardwareKeyboard];
+}
+
+- (void)tx_updateKeyRowForHardwareKeyboard {
+    if (!_toolbar) return;
+    BOOL hardwareAttached = ([GCKeyboard coalescedKeyboard] != nil);
+    if (_toolbar.hidden == hardwareAttached) return;
+    _toolbar.hidden = hardwareAttached;
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
 }
 
 #pragma mark - Keyboard

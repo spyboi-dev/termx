@@ -38,6 +38,31 @@
 // The controller sets this to the haptic.
 @property (nonatomic, copy) void (^onBell)(void);
 
+// Find in scrollback: Ghostty reports search state back through
+// the runtime action callback — START_SEARCH (the needle),
+// SEARCH_TOTAL (match count) and SEARCH_SELECTED (the selected
+// match, 0-based), END_SEARCH when the search ends — and the
+// search itself runs through binding actions (see startSearch:).
+// The block fires on the main thread. The count is real, from
+// Ghostty: no fallback counting is needed.
+typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
+    TXGhosttySearchEventStarted,
+    TXGhosttySearchEventEnded,
+    TXGhosttySearchEventTotal,
+    TXGhosttySearchEventSelected,
+};
+@property (nonatomic, copy, nullable) void (^onSearchEvent)(TXGhosttySearchEvent event, ssize_t value, NSString * _Nullable needle);
+
+// Fired on the main thread when Ghostty asks for confirmation
+// before a guest-initiated clipboard read (OSC 52 / Kitty read):
+// the guest program wants to see the host pasteboard. The
+// controller shows an alert; on Allow it calls
+// tx_completeClipboardRead:, on Deny tx_denyClipboardRead:.
+// User-initiated paste (kind PASTE) never reaches this block —
+// the user pressed paste, so it is auto-allowed. The request
+// pointer is valid until it is completed or denied.
+@property (nonatomic, copy) void (^onClipboardReadRequest)(void *request, ghostty_clipboard_request_e kind, NSString * _Nullable name);
+
 // Fired on the main thread when Ghostty reports a new grid size
 // (the receive_resize callback, via tx_setViewportColumns:). The
 // controller forwards it to the guest as a live winsize push, the
@@ -88,10 +113,28 @@
 // bracketed paste when the terminal has that mode on.
 - (void)pasteText:(NSString *)text;
 
+// Complete a clipboard read request with the host pasteboard's
+// contents (the user allowed it). Deny it instead with
+// tx_denyClipboardRead:. Both are called by the controller from
+// the clipboard-read confirmation alert.
+- (void)tx_completeClipboardRead:(void *)request;
+- (void)tx_denyClipboardRead:(void *)request;
+
 // Set the font size absolutely (Settings stepper), via Ghostty's
 // set_font_size binding action. Clamped to Termux's 4-256 pt and
 // persisted, like the pinch zoom.
 - (void)setFontSize:(CGFloat)size;
+
+// Find in scrollback, through Ghostty's search binding actions
+// (Swipterm's TerminalSearch does the same): startSearch: sends
+// "search:<needle>" (an empty needle clears the search),
+// endSearch sends "end_search", and the navigate methods send
+// "navigate_search:next/previous". No-ops before the surface
+// exists. Needles over 512 chars are truncated, Swipterm's cap.
+- (void)startSearch:(NSString *)needle;
+- (void)endSearch;
+- (void)navigateSearchNext;
+- (void)navigateSearchPrevious;
 
 // The grid ends above the key row by this many points, so the
 // prompt (the grid's last row) stays readable above it instead of

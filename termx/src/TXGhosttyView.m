@@ -21,7 +21,6 @@
 - (void)tx_setHoveredLinkURL:(NSString *)url;
 - (void)tx_updateSublayerFrames;
 - (void)tx_setViewportColumns:(uint16_t)cols rows:(uint16_t)rows widthPx:(uint32_t)w heightPx:(uint32_t)h;
-- (void)tx_completeClipboardRead:(void *)request;
 - (void)tx_ringBell;
 - (void)tx_themeDidChange:(NSNotification *)note;
 - (void)tx_handlePinch:(UIPinchGestureRecognizer *)gesture;
@@ -141,6 +140,47 @@ static bool TXGhosttyAction(ghostty_app_t app, ghostty_target_s target, ghostty_
             ? [NSString stringWithUTF8String:url] : nil];
         return true;
     }
+    if (action.tag == GHOSTTY_ACTION_START_SEARCH ||
+        action.tag == GHOSTTY_ACTION_END_SEARCH ||
+        action.tag == GHOSTTY_ACTION_SEARCH_TOTAL ||
+        action.tag == GHOSTTY_ACTION_SEARCH_SELECTED) {
+        // Find in scrollback: Ghostty reports the search back
+        // here — the needle it started with, the match total,
+        // the selected match (0-based), and the end of the
+        // search. Claimed, like the link actions: the host owns
+        // the find UI. The needle is a const char* owned by
+        // Ghostty, so it is copied before the hop to the main
+        // queue (the callback can arrive off it, like the bell).
+        TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
+        if (!view) return true;
+        TXGhosttySearchEvent event;
+        ssize_t value = 0;
+        NSString *needle = nil;
+        switch (action.tag) {
+            case GHOSTTY_ACTION_START_SEARCH:
+                event = TXGhosttySearchEventStarted;
+                {
+                    const char *n = action.action.start_search.needle;
+                    if (n && n[0] != '\0') needle = [NSString stringWithUTF8String:n];
+                }
+                break;
+            case GHOSTTY_ACTION_END_SEARCH:
+                event = TXGhosttySearchEventEnded;
+                break;
+            case GHOSTTY_ACTION_SEARCH_TOTAL:
+                event = TXGhosttySearchEventTotal;
+                value = action.action.search_total.total;
+                break;
+            default:
+                event = TXGhosttySearchEventSelected;
+                value = action.action.search_selected.selected;
+                break;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (view.onSearchEvent) view.onSearchEvent(event, value, needle);
+        });
+        return true;
+    }
     if (action.tag != GHOSTTY_ACTION_RING_BELL) return false;
     TXGhosttyView *view = (__bridge TXGhosttyView *)ghostty_app_userdata(app);
     if (!view) return true;
@@ -166,17 +206,29 @@ static ghostty_clipboard_read_result_e TXGhosttyReadClipboard(
 }
 
 // Ghostty wants confirmation before reading the clipboard (a
-// permission prompt for OSC 52 / Kitty reads). A personal terminal
-// does not prompt: auto-allow with the pasteboard contents, the
-// same completion as a plain read.
+// permission prompt for OSC 52 / Kitty reads). A user-initiated
+// paste (kind PASTE) is auto-allowed — the user pressed paste, so
+// there is nothing to ask. A guest-initiated read (OSC 52 / Kitty)
+// goes to the controller's onClipboardReadRequest block, which
+// shows an alert; the controller completes or denies it. With no
+// block set (the view used standalone) it auto-allows, the old
+// behaviour. The confirm struct is only valid for this call, so
+// the program name is copied to an NSString before the hop to the
+// main queue.
 static void TXGhosttyConfirmReadClipboard(
     void *userdata, const ghostty_clipboard_confirm_s *confirm,
     void *request, ghostty_clipboard_request_e kind) {
-    (void)confirm; (void)kind;
     TXGhosttyView *view = (__bridge TXGhosttyView *)userdata;
     if (!view) return;
+    NSString *name = nil;
+    if (confirm && confirm->name) name = [NSString stringWithUTF8String:confirm->name];
+    void (^block)(void *, ghostty_clipboard_request_e, NSString *) = view.onClipboardReadRequest;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [view tx_completeClipboardRead:request];
+        if (kind == GHOSTTY_CLIPBOARD_REQUEST_PASTE || !block) {
+            [view tx_completeClipboardRead:request];
+            return;
+        }
+        block(request, kind, name);
     });
 }
 
@@ -621,6 +673,11 @@ static void TXGhosttyWriteClipboard(
     complete.confirmed = true;
     complete.remember = false;
     ghostty_surface_complete_clipboard_request(_surface, &complete, request);
+}
+
+- (void)tx_denyClipboardRead:(void *)request {
+    if (!_surface) return;
+    ghostty_surface_deny_clipboard_request(_surface, request);
 }
 
 - (void)tx_ringBell {
@@ -1368,6 +1425,53 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     if (ghostty_surface_binding_action(_surface, action, strlen(action))) {
         TXSetTermFontSize(size);
     }
+}
+
+// Find in scrollback: the search binding actions, the same ones
+// Swipterm's TerminalSearch sends. Ghostty reports the result
+// back through the action callback (START_SEARCH / SEARCH_TOTAL /
+// SEARCH_SELECTED / END_SEARCH, see TXGhosttyAction).
+- (void)startSearch:(NSString *)needle {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startSearch:needle]; });
+        return;
+    }
+    if (!_surface) return;
+    NSString *n = needle ?: @"";
+    if (n.length > 512) n = [n substringToIndex:512];
+    NSString *action = [@"search:" stringByAppendingString:n];
+    const char *cAction = [action UTF8String];
+    ghostty_surface_binding_action(_surface, cAction, strlen(cAction));
+}
+
+- (void)endSearch {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self endSearch]; });
+        return;
+    }
+    if (!_surface) return;
+    const char *action = "end_search";
+    ghostty_surface_binding_action(_surface, action, strlen(action));
+}
+
+- (void)navigateSearchNext {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self navigateSearchNext]; });
+        return;
+    }
+    if (!_surface) return;
+    const char *action = "navigate_search:next";
+    ghostty_surface_binding_action(_surface, action, strlen(action));
+}
+
+- (void)navigateSearchPrevious {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self navigateSearchPrevious]; });
+        return;
+    }
+    if (!_surface) return;
+    const char *action = "navigate_search:previous";
+    ghostty_surface_binding_action(_surface, action, strlen(action));
 }
 
 // Reload the Ghostty config on the live surface, so a color theme

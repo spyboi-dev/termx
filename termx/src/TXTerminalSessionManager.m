@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "TXTerminalSessionManager.h"
 #import "TXGhosttyView.h"
+#import "TXTerminalShortcut.h"
 #import "KernEngine.h"
 
 @implementation TXTerminalSession
@@ -37,6 +38,15 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     BOOL _tmuxStarted;
     BOOL _tmuxStartPending;
     NSMutableString *_tmuxOutputTail;
+    // A shortcut waiting for its new window to settle at a prompt.
+    // The command is typed only once the window is observed at a
+    // prompt (flushPendingShortcutIfSettled); a window that never
+    // settles never gets it. The window name is the flush's
+    // identity: if the user switches away, the flush waits for the
+    // switch back instead of typing into the wrong window, and if
+    // the window closes, the pending shortcut is dropped.
+    TXTerminalShortcut *_pendingShortcut;
+    NSString *_pendingShortcutWindowName;
 }
 
 - (instancetype)init {
@@ -169,6 +179,19 @@ static const NSUInteger kTXConsoleTailCap = 8192;
 }
 
 - (BOOL)createSession {
+    return [self createSessionWithPendingShortcut:nil];
+}
+
+- (BOOL)createSessionWithShortcut:(TXTerminalShortcut *)shortcut {
+    if (!shortcut) return NO;
+    return [self createSessionWithPendingShortcut:shortcut];
+}
+
+// The shared creation body. A nil shortcut is the plain +
+// path; a shortcut arms the pending-shortcut flush for the new
+// window (its command types only once the window is observed at
+// a prompt — see flushPendingShortcutIfSettled).
+- (BOOL)createSessionWithPendingShortcut:(TXTerminalShortcut *)shortcut {
     if (!self.output) return NO;
     if (_tmuxStartPending) {
         // A start is still in flight: a second + would race the
@@ -179,6 +202,11 @@ static const NSUInteger kTXConsoleTailCap = 8192;
         // report it instead of leaving + dead until a reboot.
         if (![self isGuestAlive]) {
             _tmuxStartPending = NO;
+            // The start can never resolve, so a shortcut waiting
+            // on it is dropped with it: it must not flush into a
+            // later, unrelated window.
+            _pendingShortcut = nil;
+            _pendingShortcutWindowName = nil;
         } else {
             return NO;
         }
@@ -208,6 +236,13 @@ static const NSUInteger kTXConsoleTailCap = 8192;
         [_tmuxOutputTail setString:@""];
         _tmuxStarted = YES;
         _tmuxStartPending = YES;
+        // A shortcut waits on this window: its command types only
+        // once the start is observed to settle (the flush gate in
+        // checkConsoleOutputForTmuxFailure:).
+        if (shortcut) {
+            _pendingShortcut = shortcut;
+            _pendingShortcutWindowName = name;
+        }
         // The pending flag clears when the start is observed to
         // settle (see checkConsoleOutputForTmuxFailure:), not on
         // a timer: a slow guest must not lose the missing-tmux
@@ -231,6 +266,15 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     }
     NSString *name = [self nextTmuxWindowName];
     [self sendTmuxCommandPrompt:[NSString stringWithFormat:@"new-window -n %@", name]];
+    // Fresh tail for this window: only output from after the
+    // new-window command may settle the pending shortcut. A stale
+    // prompt line from the old window must not flush the command
+    // into it before tmux has switched.
+    [_tmuxOutputTail setString:@""];
+    if (shortcut) {
+        _pendingShortcut = shortcut;
+        _pendingShortcutWindowName = name;
+    }
     [_sessions addObject:[[TXTerminalSession alloc] initWithTmuxName:name displayName:@""]];
     [self rebuildDisplayNames];
     _currentIndex = _sessions.count - 1;
@@ -249,10 +293,19 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     [self notifyUpdate];
 }
 
+- (void)selectAdjacentSessionWithOffset:(NSInteger)offset {
+    if (_sessions.count <= 1) return;
+    NSInteger count = (NSInteger)_sessions.count;
+    NSInteger next = ((NSInteger)_currentIndex + offset) % count;
+    if (next < 0) next += count;
+    [self switchToSessionAtIndex:(NSUInteger)next];
+}
+
 - (void)closeSessionAtIndex:(NSUInteger)index {
     if (_sessions.count <= 1) return; // the last session never closes
     if (index >= _sessions.count) return;
     NSString *name = _sessions[index].tmuxName;
+    [self dropPendingShortcutForWindowNamed:name];
     [_sessions removeObjectAtIndex:index];
     [self rebuildDisplayNames];
     // tmux picks a window itself after a kill; select one
@@ -280,6 +333,8 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     _currentIndex = 0;
     _tmuxStarted = NO;
     _tmuxStartPending = NO;
+    _pendingShortcut = nil;
+    _pendingShortcutWindowName = nil;
     [_tmuxOutputTail setString:@""];
     [self notifyUpdate];
 }
@@ -301,6 +356,28 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     }
 }
 
+// A shell prompt line ("termx@iphone:<dir>$ " / "# ") in the tail
+// from searchStart on. The line must end at the prompt: a line
+// ending in command text is the typed command echoing, not a
+// prompt, and a prompt split across chunks only matches once the
+// tail holds the whole line. Factored out of
+// tailShowsTmuxStartSettled so the shortcut flush can reuse the
+// same line test on the whole tail.
+- (BOOL)tailShowsShellPromptFromIndex:(NSUInteger)searchStart {
+    if (searchStart >= _tmuxOutputTail.length) return NO;
+    NSRange rest = NSMakeRange(searchStart, _tmuxOutputTail.length - searchStart);
+    NSRange prompt = [_tmuxOutputTail rangeOfString:@"termx@iphone:" options:0 range:rest];
+    if (prompt.location == NSNotFound) return NO;
+    NSUInteger lineStart = NSMaxRange(prompt);
+    NSRange lineRange = NSMakeRange(lineStart, _tmuxOutputTail.length - lineStart);
+    NSRange newline = [_tmuxOutputTail rangeOfString:@"\n" options:0 range:lineRange];
+    NSUInteger lineEnd = (newline.location == NSNotFound) ? _tmuxOutputTail.length : newline.location;
+    NSString *lineRest = [_tmuxOutputTail substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
+    NSString *trimmed = [lineRest stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [trimmed hasSuffix:@"$"] || [trimmed hasSuffix:@"#"];
+}
+
 // The shell prompt, seen in the console bytes after the tmux
 // start command's echo: the start has settled (tmux attached and
 // the inner shell printed its prompt). The echo gates it: a prompt
@@ -312,17 +389,57 @@ static const NSUInteger kTXConsoleTailCap = 8192;
 - (BOOL)tailShowsTmuxStartSettled {
     NSRange echo = [_tmuxOutputTail rangeOfString:@"tmux new-session"];
     if (echo.location == NSNotFound) return NO;
-    NSRange rest = NSMakeRange(NSMaxRange(echo), _tmuxOutputTail.length - NSMaxRange(echo));
-    NSRange prompt = [_tmuxOutputTail rangeOfString:@"termx@iphone:" options:0 range:rest];
-    if (prompt.location == NSNotFound) return NO;
-    NSUInteger lineStart = NSMaxRange(prompt);
-    NSRange lineRange = NSMakeRange(lineStart, _tmuxOutputTail.length - lineStart);
-    NSRange newline = [_tmuxOutputTail rangeOfString:@"\n" options:0 range:lineRange];
-    NSUInteger lineEnd = (newline.location == NSNotFound) ? _tmuxOutputTail.length : newline.location;
-    NSString *lineRest = [_tmuxOutputTail substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
-    NSString *trimmed = [lineRest stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return [trimmed hasSuffix:@"$"] || [trimmed hasSuffix:@"#"];
+    return [self tailShowsShellPromptFromIndex:NSMaxRange(echo)];
+}
+
+// The pending shortcut's window is observed at a prompt: the
+// window is the one on screen, and the new window has printed a
+// prompt since it was created. While a tmux start is still
+// pending the gate is the start's own settle (echo + prompt),
+// the same observation the missing-tmux detection uses — the
+// screen check is not added there, because the settle branch
+// below clears the tail in the same chunk and a screen that lags
+// one chunk would lose the command with no later chunk to retry
+// on. Once tmux is up the gate is a prompt in the fresh tail
+// plus the visible screen at a prompt: the tail alone could hold
+// a prompt redrawn from another window, and the screen alone
+// could still show the old window's prompt before tmux switched.
+// The current-window check is what keeps the command out of a
+// window the user switched to while the new one was settling.
+- (BOOL)pendingShortcutWindowIsAtPrompt {
+    if (!_pendingShortcut || !_pendingShortcutWindowName) return NO;
+    if (![_pendingShortcutWindowName isEqualToString:self.currentSession.tmuxName]) return NO;
+    if (_tmuxStartPending) return [self tailShowsTmuxStartSettled];
+    return [self tailShowsShellPromptFromIndex:0] && [self isShellAtPrompt];
+}
+
+// Type the pending shortcut's command into its window, once,
+// and only once the window is observed at a prompt (above). A
+// window that never settles never gets the command: no blind
+// send, no retry loop. One line at a time, each with its own
+// Return: sendTypedText diverts multi-line text to the paste
+// path, and a shell must not read the lines as Return presses.
+- (void)flushPendingShortcutIfSettled {
+    if (![self pendingShortcutWindowIsAtPrompt]) return;
+    TXTerminalShortcut *shortcut = _pendingShortcut;
+    _pendingShortcut = nil;
+    _pendingShortcutWindowName = nil;
+    if (!self.output) return;
+    for (NSString *line in [shortcut startupLines]) {
+        [self.output sendTypedText:line mods:GHOSTTY_MODS_NONE];
+        [self.output sendKey:GHOSTTY_KEY_ENTER mods:GHOSTTY_MODS_NONE];
+    }
+}
+
+// The pending shortcut's window went away before it settled:
+// drop the shortcut with it, so the command never types into a
+// window that is not its own.
+- (void)dropPendingShortcutForWindowNamed:(NSString *)tmuxName {
+    if (_pendingShortcutWindowName &&
+        [_pendingShortcutWindowName isEqualToString:tmuxName]) {
+        _pendingShortcut = nil;
+        _pendingShortcutWindowName = nil;
+    }
 }
 
 // A tmux "can't find window" / "no such window" error naming a
@@ -386,6 +503,7 @@ static const NSUInteger kTXConsoleTailCap = 8192;
         if ([_sessions[i].tmuxName isEqualToString:tmuxName]) { index = i; break; }
     }
     if (index == NSNotFound || _sessions.count <= 1) return;
+    [self dropPendingShortcutForWindowNamed:tmuxName];
     BOOL wasCurrent = (index == _currentIndex);
     [_sessions removeObjectAtIndex:index];
     [self rebuildDisplayNames];
@@ -415,7 +533,10 @@ static const NSUInteger kTXConsoleTailCap = 8192;
             _tmuxStartPending = NO;
             _tmuxStarted = NO;
             [_tmuxOutputTail setString:@""];
-            if (_sessions.count > 1) [_sessions removeLastObject];
+            if (_sessions.count > 1) {
+                [self dropPendingShortcutForWindowNamed:_sessions.lastObject.tmuxName];
+                [_sessions removeLastObject];
+            }
             [self rebuildDisplayNames];
             _currentIndex = 0;
             [self notifyUpdate];
@@ -432,6 +553,12 @@ static const NSUInteger kTXConsoleTailCap = 8192;
     // its card, long after startup.
     NSString *dead = [self deadWindowNameInTail];
     if (dead) [self pruneDeadSessionNamed:dead];
+    // A shortcut waiting on its window: flush it the moment the
+    // window is observed at a prompt. This runs before the settle
+    // branch below clears the tail: the first-start settle is the
+    // flush gate there, and the tail must still hold the prompt
+    // when the gate is read.
+    [self flushPendingShortcutIfSettled];
     if (_tmuxStartPending && [self tailShowsTmuxStartSettled]) {
         // The start settled: the command echoed and a shell prompt
         // came back inside tmux. Clear the flag on this observation,

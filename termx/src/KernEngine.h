@@ -103,6 +103,16 @@ extern NSString* const kTermXStateChanged;
 // the About screen says "older release" instead of guessing.
 @property (nonatomic, readonly, nullable) NSString* installedImageRelease;
 
+// Host power usage (v1, host-only): the app process's accumulated
+// energy and CPU time across launches, sampled from
+// task_info(TASK_POWER_INFO_V2) while the guest sampling window is
+// open (boot until stop) and persisted to Documents/power-stats.json.
+// Whole-process totals only: there is no guest per-process split
+// yet (that needs a guest-bridge endpoint and an image rebuild).
+// 0 until the first guest boot has sampled.
+@property (nonatomic, readonly) unsigned long long totalEnergyNanojoules; // nJ
+@property (nonatomic, readonly) unsigned long long totalCpuNanoseconds;   // ns
+
 // YES when the persistent data disk file exists on disk, even before
 // this boot opened it: the startup screen shows its usage from the
 // file itself (storageUsedBytes/storageTotalBytes read the sparse

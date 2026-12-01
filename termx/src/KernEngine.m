@@ -81,6 +81,11 @@ static uint32_t TXComputeGuestMemoryMiB(void);
 // size it was created at until the user erases it (see
 // createDataDiskIfNeeded).
 static const uint64_t kDefaultDataDiskGiB = 2;
+// Host power stats (v1): how often the sampler persists the totals
+// to Documents/power-stats.json — Swipterm's usageCheckpointInterval
+// (120 s). Sampling itself rides the memory sampler's cadence; only
+// the disk write is throttled to this.
+static const NSTimeInterval kTXPowerStatsSaveIntervalSeconds = 120;
 
 @interface KernEngine () {
     const kernarium_runtime_api* _api;
@@ -116,6 +121,24 @@ static const uint64_t kDefaultDataDiskGiB = 2;
     // setMemorySamplerIntervalMs, cancelled in stopMemorySampler;
     // nil when not running. Guarded by @synchronized(self).
     dispatch_source_t _samplerTimer;
+    // Host power stats (v1, host-only): task_energy (nJ) and CPU
+    // time (ns) from task_info(TASK_POWER_INFO_V2), accumulated as
+    // deltas against a baseline taken on the first sample of each
+    // sampling window (see samplePowerOnce). The totals persist
+    // across launches in Documents/power-stats.json (see
+    // _powerStatsPath); there is no database layer. These fields
+    // are read on the main thread (Settings) and written on the
+    // sampler queue, so every access is under @synchronized(self).
+    __strong NSString *_powerStatsPath;
+    unsigned long long _powerTotalEnergyNJ;
+    unsigned long long _powerTotalCpuNs;
+    unsigned long long _powerBaselineEnergyNJ;
+    unsigned long long _powerBaselineCpuNs;
+    BOOL _powerBaselineValid;
+    // When the JSON was last written: the sampler only persists
+    // every kTXPowerStatsSaveIntervalSeconds, so a 5 s tick does
+    // not rewrite the file 720 times an hour. 0 means never.
+    CFAbsoluteTime _powerLastSavedAt;
     // Background quiesce (the reboot-crash fix, 2026-11-22): a serial
     // queue that orders the guest lifecycle calls (quiesce on
     // background, resume on foreground), so a fast background /
@@ -140,6 +163,15 @@ static const uint64_t kDefaultDataDiskGiB = 2;
 // Runs on _lifecycleQueue only: suspends the guest and settles its
 // disk (see quiesceGuestForBackground).
 - (void)quiesceGuestForBackground;
+// Host power stats (v1, host-only): samplePowerOnce accumulates one
+// task_info(TASK_POWER_INFO_V2) delta; savePowerStats writes the
+// totals to Documents/power-stats.json; finalizePowerStats takes the
+// final sample, saves, and closes the window; loadPowerStats reads
+// the file back at launch.
+- (void)samplePowerOnce;
+- (void)savePowerStats;
+- (void)finalizePowerStats;
+- (void)loadPowerStats;
 // Launch update check: settles whether the installed image is this
 // build's release, on a background queue (see
 // checkForImageUpdateForLaunch). It never blocks booting: the state
@@ -408,6 +440,12 @@ static void ConsoleOutput(void* context, const void* buffer, size_t length) {
         // is created once and reused on every boot (see
         // createDataDiskIfNeededWithError:).
         _dataDiskPath = [_guestDir stringByAppendingPathComponent:@"termx-data.ext4"];
+        // Host power stats (v1): a small JSON file in Documents, not
+        // in the guest dir — the totals are the host app's, not the
+        // guest's. Loaded here so Settings shows past launches'
+        // totals before the first boot of this launch samples.
+        _powerStatsPath = TXCanonicalizePath([docs stringByAppendingPathComponent:@"power-stats.json"]);
+        [self loadPowerStats];
         // The runtime framework is deliberately NOT loaded here: the
         // app binary carries no framework load commands, and the
         // framework (53 MB, kernel inside) is dlopen()ed on Start
@@ -792,6 +830,10 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
                     TXFormatBytes(sysFree), sysFree);
         TXLogFlush();
     }
+    // Host power stats ride on this sampler's cadence (see
+    // samplePowerOnce): one task_info call per tick, silent — no
+    // log line per sample.
+    [self samplePowerOnce];
 }
 
 - (void)startMemorySampler {
@@ -841,6 +883,110 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
         }
     }
     if (wasRunning) TXLogDebug(@"SAMPLER stopped");
+}
+
+// Host power stats (v1, host-only): the whole app process's energy
+// and CPU time, from task_info(TASK_POWER_INFO_V2) — the same
+// source Swipterm's PowerUsageStore reads, minus Swipterm's
+// per-process split and GRDB buckets, which need a guest-bridge
+// endpoint and a database layer TermX does not have. task_energy is
+// the process's cumulative energy in nanojoules (arm64); the CPU
+// time is cpu_energy.total_user + total_system, in nanoseconds.
+// Both counters are cumulative since process start, so each sample
+// adds only the delta against the baseline taken on the first sample
+// of the window; a sample below its baseline (a counter reset, which
+// does not happen for a live task) adds nothing. The window is the
+// memory sampler's: the first tick after startMemorySampler sets
+// the baseline, finalizePowerStats closes it, and the gap between
+// windows (download, install, idle) is not counted. One task_info
+// call per tick, silent — nothing is logged per sample — and the
+// JSON is rewritten at most every kTXPowerStatsSaveIntervalSeconds,
+// so a long session costs one tiny atomic write every 2 minutes.
+- (void)samplePowerOnce {
+    task_power_info_v2_data_t powerInfo;
+    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+    if (task_info(mach_task_self(), TASK_POWER_INFO_V2,
+                  (task_info_t)&powerInfo, &count) != KERN_SUCCESS) return;
+    unsigned long long energy = (unsigned long long)powerInfo.task_energy;
+    unsigned long long cpuNs = (unsigned long long)powerInfo.cpu_energy.total_user
+        + (unsigned long long)powerInfo.cpu_energy.total_system;
+    BOOL saveDue = NO;
+    @synchronized (self) {
+        if (!_powerBaselineValid) {
+            _powerBaselineEnergyNJ = energy;
+            _powerBaselineCpuNs = cpuNs;
+            _powerBaselineValid = YES;
+            return;
+        }
+        if (energy >= _powerBaselineEnergyNJ) {
+            _powerTotalEnergyNJ += energy - _powerBaselineEnergyNJ;
+        }
+        if (cpuNs >= _powerBaselineCpuNs) {
+            _powerTotalCpuNs += cpuNs - _powerBaselineCpuNs;
+        }
+        _powerBaselineEnergyNJ = energy;
+        _powerBaselineCpuNs = cpuNs;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (_powerLastSavedAt == 0 ||
+            (now - _powerLastSavedAt) >= kTXPowerStatsSaveIntervalSeconds) {
+            _powerLastSavedAt = now;
+            saveDue = YES;
+        }
+    }
+    if (saveDue) [self savePowerStats];
+}
+
+- (void)savePowerStats {
+    unsigned long long energy, cpuNs;
+    @synchronized (self) {
+        energy = _powerTotalEnergyNJ;
+        cpuNs = _powerTotalCpuNs;
+    }
+    if (!_powerStatsPath) return;
+    NSDictionary *dict = @{
+        @"totalEnergyNanojoules": @(energy),
+        @"totalCpuNanoseconds": @(cpuNs),
+        @"savedAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:&error];
+    if (!data) return;
+    [data writeToFile:_powerStatsPath atomically:YES];
+}
+
+- (void)loadPowerStats {
+    if (!_powerStatsPath) return;
+    NSData *data = [NSData dataWithContentsOfFile:_powerStatsPath];
+    if (!data) return; // first launch: no file yet, totals start at 0
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (![json isKindOfClass:[NSDictionary class]]) return; // corrupt: keep 0s
+    NSDictionary *dict = (NSDictionary *)json;
+    @synchronized (self) {
+        _powerTotalEnergyNJ = [(dict[@"totalEnergyNanojoules"]) unsignedLongLongValue];
+        _powerTotalCpuNs = [(dict[@"totalCpuNanoseconds"]) unsignedLongLongValue];
+    }
+}
+
+// Close the sampling window: take the final sample (so the energy
+// up to the stop is not lost), persist, and drop the baseline so a
+// later window starts clean instead of counting the gap. No-op when
+// no window is open (guest never booted, or already finalized).
+- (void)finalizePowerStats {
+    BOOL active = NO;
+    @synchronized (self) { active = _powerBaselineValid; }
+    if (!active) return;
+    [self samplePowerOnce];
+    [self savePowerStats];
+    @synchronized (self) { _powerBaselineValid = NO; }
+}
+
+- (unsigned long long)totalEnergyNanojoules {
+    @synchronized (self) { return _powerTotalEnergyNJ; }
+}
+
+- (unsigned long long)totalCpuNanoseconds {
+    @synchronized (self) { return _powerTotalCpuNs; }
 }
 
 // Boot watchdog (item 1): a hung boot used to strand the user
@@ -955,6 +1101,10 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
         }
     } else if (state == TermXStateStopped || state == TermXStateFailed ||
                state == TermXStateIdle || state == TermXStateReady) {
+        // The run ended (stop, failure, or a state that means no boot
+        // is in flight): take the power stats' final sample before
+        // the sampler goes away, so the last window is not lost.
+        [self finalizePowerStats];
         [self stopMemorySampler];
         // The guest is off: nothing listens on the iPhone's
         // localhost, so a browser gets a clean refused connection.
@@ -1157,6 +1307,7 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
 // background, request_stop ends the suspended run all the same, and
 // _quiesced is cleared because there is nothing left to resume.
 - (void)stopGuestForTermination {
+    [self finalizePowerStats]; // termination must not lose the last window
     if (!_api || !_running) return;
     TXLogEngine(@"Terminate: stopping the guest so the session ends clean");
     TXLogFlush();
@@ -1238,6 +1389,7 @@ static NSString* TXGuestSuspensionWord(uint32_t suspension) {
 // next launch boots normally, with the data-disk integrity check in
 // the pre-flight as the guard for a dirty disk.
 - (void)enterBackground {
+    [self finalizePowerStats]; // backgrounding must not lose the last window
     // Two paths, by state. Running: quiesce the guest so the next
     // launch does not find a dirty data disk (the reboot crash,
     // 2026-11-22: TermX never stopped the guest when the user left
@@ -2098,6 +2250,7 @@ static uint32_t TXComputeGuestMemoryMiB(void) {
 }
 
 - (void)stopGuest {
+    [self finalizePowerStats]; // take the final sample before the sampler stops
     [self stopMemorySampler]; // clean shutdown ends the sampling window
     // Stopping a download cancels it (the background session saves
     // resume data) and goes back to Idle; stopping a running guest

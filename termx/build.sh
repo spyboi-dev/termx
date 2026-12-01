@@ -79,7 +79,7 @@ FWSHA=$(sha256sum Frameworks/KRuntime_6_18_4K.framework/KRuntime_6_18_4K | cut -
 CFLAGS="-target arm64-apple-ios$MIN -isysroot $SDK -miphoneos-version-min=$MIN -fobjc-arc -O2 -Wno-deprecated-declarations -DTERMX_BUILD_COMMIT=\"$COMMIT\" -DTERMX_FRAMEWORK_SHA256=\"$FWSHA\" -I$SRC -IFrameworks/Ghostty/include -F$SDK/System/Library/SubFrameworks -F$SDK/System/Library/PrivateFrameworks"
 
 echo "== compile"
-for f in main AppDelegate TerminalViewController KernEngine GuestInstall TXCrashLog TXLog TXLogViewController TXStartupViewController TXAboutViewController TXGuestFlow TXLocalhostProxy TXGhosttyView TXBackgroundKeepAlive TXStikJITCoordinator TXStikJITTransport TXPairingStore TXLoopbackProbe TXOnDevicePairing TXTerminalSessionManager TXSettingsViewController TXJITDetailViewController TXGhosttyConfigViewController TXTerminalTheme TXLocalhostDetailViewController TXOpenURLSheetViewController TXQRCodeViewController; do
+for f in main AppDelegate TerminalViewController KernEngine GuestInstall TXCrashLog TXLog TXLogViewController TXStartupViewController TXAboutViewController TXGuestFlow TXLocalhostProxy TXGhosttyView TXBackgroundKeepAlive TXStikJITCoordinator TXStikJITTransport TXPairingStore TXLoopbackProbe TXOnDevicePairing TXTerminalSessionManager TXTerminalShortcut TXShortcutsViewController TXSettingsViewController TXJITDetailViewController TXGhosttyConfigViewController TXTerminalTheme TXLocalhostDetailViewController TXOpenURLSheetViewController TXQRCodeViewController; do
   echo "   $f.m"
   $CLANG $CFLAGS -c "$SRC/$f.m" -o "$OUT/$f.o"
 done
@@ -116,7 +116,7 @@ ld64.lld-18 -arch arm64 -platform_version ios $MIN 26.5 \
   "$OUT"/TXGhosttyView.o "$OUT"/TXBackgroundKeepAlive.o \
   "$OUT"/TXStikJITCoordinator.o "$OUT"/TXStikJITTransport.o \
   "$OUT"/TXPairingStore.o "$OUT"/TXLoopbackProbe.o "$OUT"/TXOnDevicePairing.o \
-  "$OUT"/TXTerminalSessionManager.o "$OUT"/TXSettingsViewController.o \
+  "$OUT"/TXTerminalSessionManager.o "$OUT"/TXTerminalShortcut.o "$OUT"/TXShortcutsViewController.o "$OUT"/TXSettingsViewController.o \
   "$OUT"/TXJITDetailViewController.o "$OUT"/TXGhosttyConfigViewController.o \
   "$OUT"/TXTerminalTheme.o "$OUT"/TXLocalhostDetailViewController.o \
   "$OUT"/TXOpenURLSheetViewController.o "$OUT"/TXQRCodeViewController.o \
@@ -126,7 +126,7 @@ ld64.lld-18 -arch arm64 -platform_version ios $MIN 26.5 \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework Metal -framework MetalKit \
   -framework CoreText -framework CoreLocation -framework IOSurface \
-  -framework CoreImage -framework SafariServices \
+  -framework CoreImage -framework SafariServices -framework GameController \
   -framework Security -framework BackgroundTasks -framework UserNotifications \
   -lz -lobjc -lSystem -lc++ \
   -o "$APP/TermX"
