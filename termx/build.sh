@@ -31,8 +31,12 @@ OUT=build
 # Absolute: the script cds into $OUT to zip, and the post-build
 # verification below still needs this path after the cd.
 APP="$(pwd)/$OUT/Payload/TermX.app"
-# 27.0: the embedded Kernarium frameworks declare MinimumOSVersion 27.0.
-MIN=27.0
+# 26.0: KRuntime declares MinimumOSVersion 26.0 (fork pin e1358dd90,
+# Apple.cmake forces 26.0). The three GPU frameworks it loads must
+# also be 26.0 builds; the preflight below refuses to build while any
+# embedded framework still declares a higher floor, because dyld
+# would reject it on iOS 26 at guest start.
+MIN=26.0
 
 # Toolchain preflight: a VM restart wipes the apt tools (clang-18,
 # ld64.lld-18 live in /usr/bin, not the workspace), and without this
@@ -68,6 +72,43 @@ fi
 
 rm -rf "$OUT"
 mkdir -p "$APP/Frameworks"
+
+# Every embedded framework's binary floor must be at or below $MIN:
+# dyld refuses a framework whose LC_BUILD_VERSION minos is newer than
+# the running OS, so a stale 27.0 GPU framework would break iOS 26
+# at guest start even with the app itself at 26.0.
+python3 - "$MIN" <<'PYEOF'
+import glob, os, struct, sys
+limit = tuple(int(x) for x in sys.argv[1].split("."))
+bad = []
+for fw in sorted(glob.glob("Frameworks/*.framework")):
+    name = os.path.basename(fw)[:-len(".framework")]
+    path = os.path.join(fw, name)
+    if not os.path.exists(path):
+        continue
+    with open(path, "rb") as f:
+        data = f.read(65536)
+    magic, = struct.unpack_from("<I", data, 0)
+    if magic != 0xfeedfacf:
+        continue
+    ncmds, = struct.unpack_from("<I", data, 16)
+    off = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 0x32:  # LC_BUILD_VERSION
+            _, m, _ = struct.unpack_from("<III", data, off + 8)
+            ver = (m >> 16, (m >> 8) & 0xff, m & 0xff)
+            if ver > limit + (0,) * (3 - len(limit)):
+                bad.append(f"{name} declares minos {ver[0]}.{ver[1]}.{ver[2]}")
+            break
+        off += size
+if bad:
+    print("ERROR: embedded framework floor above MIN=" + sys.argv[1] + ":", file=sys.stderr)
+    for b in bad:
+        print("  " + b, file=sys.stderr)
+    print("Rebuild the Kernarium frameworks at the 26.0 floor (fork packaging) and vendor all four.", file=sys.stderr)
+    sys.exit(1)
+PYEOF
 
 CLANG=clang-18
 # The build marker in engine.log: the short commit of the source this

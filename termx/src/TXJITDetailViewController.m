@@ -146,7 +146,12 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
     BOOL builtIn = [self isBuiltIn];
     switch (section) {
         case TXJITSectionMethod: return 2;
-        case TXJITSectionPairing: return builtIn ? 4 : 0;
+        case TXJITSectionPairing: {
+            if (!builtIn) return 0;
+            // On-device pairing is iOS 27+; on iOS 26 the section is
+            // the status row plus the pairing-file import only.
+            return [TXOnDevicePairing isSupported] ? 4 : 2;
+        }
         case TXJITSectionConnection: {
             if (!builtIn) return 0;
             TXStikJITCoordinator *coordinator = [TXStikJITCoordinator shared];
@@ -204,6 +209,9 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
                 return cell;
             }
             case 1: {
+                if (![TXOnDevicePairing isSupported]) {
+                    return [self buttonCellForTableView:tableView title:@"Import pairing file" destructive:NO];
+                }
                 NSString *title = pairing.active ? @"Cancel pairing" : @"Pair on this iPhone";
                 return [self buttonCellForTableView:tableView title:title destructive:NO];
             }
@@ -324,6 +332,16 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
         return;
     }
     if (indexPath.section == TXJITSectionPairing) {
+        BOOL importRow = indexPath.row == 3
+            || (indexPath.row == 1 && ![TXOnDevicePairing isSupported]);
+        if (importRow) {
+            UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+                initWithDocumentTypes:@[@"public.property-list"] inMode:UIDocumentPickerModeImport];
+            picker.delegate = self;
+            picker.modalPresentationStyle = UIModalPresentationFormSheet;
+            [self presentViewController:picker animated:YES completion:nil];
+            return;
+        }
         switch (indexPath.row) {
             case 1:
                 if (pairing.active) {
@@ -333,14 +351,6 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
                 }
                 [self.tableView reloadData];
                 break;
-            case 3: {
-                UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-                    initWithDocumentTypes:@[@"public.property-list"] inMode:UIDocumentPickerModeImport];
-                picker.delegate = self;
-                picker.modalPresentationStyle = UIModalPresentationFormSheet;
-                [self presentViewController:picker animated:YES completion:nil];
-                break;
-            }
             default: break;
         }
         return;

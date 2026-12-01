@@ -19,8 +19,9 @@
 // background grace period remains, and the UI says so. The PIN is
 // also sent as a local notification.
 //
-// Pairing is iOS 27 and later; TermX's minimum is 27.0, so it is
-// always available here. When the pairing library is not in the
+// Pairing is iOS 27 and later; TermX's minimum is 26.0, so every
+// entry point is gated on +isSupported and the pairing-file import
+// stays the path on iOS 26. When the pairing library is not in the
 // build (host-only build without termx/rppairing-artifact/), start
 // fails with "Pairing library missing" and the file import stays
 // the only path.

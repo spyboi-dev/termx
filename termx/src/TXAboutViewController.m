@@ -1002,7 +1002,7 @@ static void TXSetEffectiveConfiguredPorts(NSArray<NSNumber *> *ports) {
     }
     TXOnDevicePairing *pairing = [TXOnDevicePairing shared];
     if (self.jitPairButton) {
-        self.jitPairButton.hidden = pairing.active;
+        self.jitPairButton.hidden = pairing.active || ![TXOnDevicePairing isSupported];
     }
     if (self.jitPairCancelButton) {
         self.jitPairCancelButton.hidden = !pairing.active;

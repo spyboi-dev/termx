@@ -306,6 +306,33 @@ jobs:
           ./dependencies/build-apple-gpu.sh --platform ios --jobs 3
           df -h /
 
+      # TermX embeds the three GPU frameworks the runtime loads, and
+      # its floor is iOS 26.0: dyld refuses a framework whose binary
+      # minos is newer than the running OS. The copies vendored from
+      # Andarium's IPA declare 27.0, so ship the prefix's own builds
+      # (the fork's GPU scripts target 26.0) and prove the floor here.
+      # If this fails, the restored cache holds a 27.0 prefix: bump
+      # the cache key suffix above and re-run.
+      - name: Verify and upload GPU frameworks
+        run: |
+          GPU=kernarium/.build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64/Frameworks
+          for fw in KosmicKrisp MesaEGL MesaGallium; do
+            test -d "$GPU/$fw.framework" || { echo "missing $GPU/$fw.framework"; exit 1; }
+            MINOS=$(otool -l "$GPU/$fw.framework/$fw" | awk '/LC_BUILD_VERSION/{found=1} found && /minos/{print $2; exit}')
+            echo "$fw minos $MINOS"
+            [ "$MINOS" = "26.0" ] || { echo "$fw declares minos $MINOS, want 26.0 (stale cache? bump the cache key)"; exit 1; }
+          done
+
+      - name: Upload GPU frameworks
+        uses: actions/upload-artifact@v4
+        with:
+          name: GPU-frameworks
+          path: |
+            kernarium/.build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64/Frameworks/KosmicKrisp.framework
+            kernarium/.build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64/Frameworks/MesaEGL.framework
+            kernarium/.build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64/Frameworks/MesaGallium.framework
+          if-no-files-found: error
+
       - name: Build iOS network prefix
         run: |
           cd kernarium
