@@ -1801,7 +1801,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
             NSString *seq = promptRow > 0
                 ? [NSString stringWithFormat:@"\x1B[2J\x1B[3J\x1B[H\x1B[%luB", (unsigned long)promptRow]
                 : @"\x1B[2J\x1B[3J\x1B[H";
-            [strongSelf->_output feedGuestOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
+            [strongSelf->_output feedHostOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
             // The shell prompt is only ever printed by the shell
             // itself, never by the boot log — but only when it is
             // the prompt: a substring search for "@iphone:" anywhere
@@ -3058,7 +3058,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     NSString *seq = promptRow > 0
         ? [NSString stringWithFormat:@"\x1B[H\x1B[%luB", (unsigned long)promptRow]
         : @"\x1B[H";
-    [_output feedGuestOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
+    [_output feedHostOutput:[seq dataUsingEncoding:NSASCIIStringEncoding]];
 }
 
 // The status bar follows the terminal theme: Info.plist forces

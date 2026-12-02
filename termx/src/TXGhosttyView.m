@@ -277,6 +277,22 @@ static void TXGhosttyWriteClipboard(
     });
 }
 
+// The guest-output parser states for the clear handling in
+// tx_transformedOutput:. CSI and ESC-intermediate sequences are
+// accumulated whole before they are classified, so the padding
+// decision is made with the full sequence in hand; string
+// sequences (OSC/DCS/APC/PM/SOS) stream through, since they are
+// cursor-neutral and can be long (an OSC 52 clipboard payload).
+typedef NS_ENUM(NSInteger, TXOutputParseState) {
+    TXOutputParseGround = 0,
+    TXOutputParseEsc,
+    TXOutputParseEscIntermediate,
+    TXOutputParseCsi,
+    TXOutputParseCsiDiscard, // an overlong CSI: streamed, unclassified
+    TXOutputParseString,
+    TXOutputParseStringEsc,  // ESC seen inside a string sequence
+};
+
 @implementation TXGhosttyView {
     ghostty_app_t _app;
     ghostty_config_t _config;
@@ -284,6 +300,21 @@ static void TXGhosttyWriteClipboard(
     CADisplayLink *_tickLink;
     TXGhosttyTickProxy *_tickProxy;
     NSMutableData *_pendingOutput;
+    // Guest-output clear handling (tx_transformedOutput:): the
+    // parser state across chunks, the sequence being accumulated,
+    // whether the guest is on the alternate screen (vim/less —
+    // never padded), and the clear cluster being tracked: a home
+    // and an erase seen with no printable output since. When both
+    // have been seen on the primary screen, the next byte that
+    // draws (the shell's fresh prompt) is preceded by a
+    // cursor-down to the last grid row, so the prompt lands just
+    // above the key row instead of behind the status bar.
+    TXOutputParseState _parseState;
+    NSMutableData *_sequenceBuffer;
+    BOOL _stringIsOsc; // OSC also ends on BEL; the other strings do not
+    BOOL _altScreenActive;
+    BOOL _clearHomeSeen;
+    BOOL _clearEdSeen;
     BOOL _surfaceReady;
     BOOL _focused;
     BOOL _needsFrame; // a frame is owed (wakeup, output, resize, focus)
@@ -376,6 +407,7 @@ static void TXGhosttyWriteClipboard(
     // terminal screen goes away.
     _focused = YES;
     _pendingOutput = [NSMutableData data];
+    _sequenceBuffer = [NSMutableData data];
     _lastSizePx = CGSizeZero;
     _pinchLastScale = 1.0;
     _pinchFontSize = TXTermFontSize();
@@ -713,19 +745,439 @@ static void TXGhosttyWriteClipboard(
     self.backgroundColor = TXTerminalThemeBackgroundColor();
 }
 
-#pragma mark - Public API
+#pragma mark - Guest output clear handling
 
-- (void)feedGuestOutput:(NSData *)data {
-    if (!data.length) return;
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self feedGuestOutput:data]; });
+// After a primary-screen clear (the `clear` command, Ctrl+L),
+// the shell draws its fresh prompt wherever the clear left the
+// cursor: home, row 1 — behind the status bar and the floating
+// top buttons, because the grid is edge-to-edge at the top. The
+// prompt the user types at rests on the grid's last row, just
+// above the key row. So guest output is scanned as it is fed:
+// when a clear cluster completes on the primary screen (a home
+// and an erase with no printable output since), a cursor-down
+// to the last row is inserted before the next byte that draws,
+// and the prompt lands there. Typing, wrapping and scrolling
+// then behave exactly as they do at rest, because the grid and
+// the cursor really are at the bottom — no rendering offset, so
+// mouse, selection and scroll mapping stay native.
+//
+// The scan is a small VT parser over the output stream, stateful
+// across chunks (a sequence split across two console chunks is
+// still classified whole). A cluster continues through the
+// operations a clear is made of — ED, a home CUP, SGR, EL, mode
+// sets, cursor-neutral strings — and ends at the first byte or
+// sequence that draws or moves the cursor some other way; the
+// padding is inserted at that point, so a home that follows the
+// erase (ESC[2J ESC[H) is still honoured before the prompt is
+// padded down. The alternate screen is tracked from DECSET /
+// DECRST 47/1047/1049 and never padded: vim and less clear
+// their own screen and draw with absolute positioning, and a
+// pad there would move their cursor. A bare erase with no home
+// is not padded either — the guest left the cursor where it
+// was on purpose, and only the clear-and-home pattern (what
+// `clear` and Ctrl+L emit) means "fresh prompt at the top".
+// Ctrl+L needs no special case: readline's clear-and-redraw
+// emits the same home+erase, then redraws the prompt and the
+// current input from the cursor, so the redraw lands on the
+// last row with the input intact.
+//
+// The boot clear does not pass through here: it is host output
+// (feedHostOutput:), written exactly as composed, so the boot
+// prompt keeps opening below the top buttons. A resize or pinch
+// after a clear needs no re-padding: Ghostty's reflow keeps the
+// prompt line and the cursor together and visible, and output
+// scrolls once it reaches the bottom again.
+
+- (BOOL)tx_clearArmed {
+    return !_altScreenActive && _clearHomeSeen && _clearEdSeen;
+}
+
+- (void)tx_resetClearCluster {
+    _clearHomeSeen = NO;
+    _clearEdSeen = NO;
+}
+
+// A cluster-ending byte or sequence is about to be emitted: pad
+// the cursor to the last row first if a clear is armed, then
+// the cluster is over either way.
+- (void)tx_endClearClusterInto:(NSMutableData *)out {
+    if ([self tx_clearArmed] && _viewportRows > 1) {
+        char pad[16];
+        int n = snprintf(pad, sizeof(pad), "\x1B[%uB", (unsigned)(_viewportRows - 1));
+        if (n > 0) [out appendBytes:pad length:(NSUInteger)n];
+        TXLogEngine(@"Clear: prompt padded to last row (rows=%u)", (unsigned)_viewportRows);
+    }
+    [self tx_resetClearCluster];
+}
+
+// One CSI sequence, classified. Continuing sequences (the clear
+// cluster's own operations) are emitted as-is and keep the
+// cluster; ending sequences are preceded by the padding when a
+// clear is armed. Alternate-screen toggles switch the tracking
+// and drop any cluster: the screen the clear belonged to is
+// gone, or the restored primary screen already holds its prompt.
+- (void)tx_handleCSISequence:(NSData *)seq final:(uint8_t)final into:(NSMutableData *)out {
+    const uint8_t *b = (const uint8_t *)seq.bytes;
+    NSUInteger len = seq.length;
+    // Parameter bytes run from after "ESC [" to the first
+    // intermediate or final byte.
+    NSUInteger pStart = 2;
+    NSUInteger pEnd = pStart;
+    while (pEnd < len && b[pEnd] >= 0x30 && b[pEnd] <= 0x3F) pEnd++;
+    BOOL priv = (pEnd > pStart && b[pStart] == '?');
+    BOOL privOther = (pEnd > pStart && (b[pStart] == '<' || b[pStart] == '=' || b[pStart] == '>'));
+    // Parameters: ';'-separated, empty means default (-1 here);
+    // ':' sub-parameters keep only their leading value.
+    NSInteger params[16];
+    NSUInteger nParams = 0;
+    NSUInteger i = pStart + ((priv || privOther) ? 1 : 0);
+    NSInteger cur = -1;
+    BOOL haveCur = NO;
+    BOOL inSub = NO;
+    BOOL anyParamBytes = (i < pEnd);
+    for (; i < pEnd; i++) {
+        uint8_t c = b[i];
+        if (c == ';') {
+            if (nParams < 16) params[nParams++] = haveCur ? cur : -1;
+            cur = -1; haveCur = NO; inSub = NO;
+        } else if (c == ':') {
+            inSub = YES;
+        } else if (c >= '0' && c <= '9' && !inSub) {
+            cur = (haveCur ? cur : 0) * 10 + (c - '0');
+            if (cur > 100000) cur = 100000;
+            haveCur = YES;
+        }
+    }
+    if (anyParamBytes && nParams < 16) params[nParams++] = haveCur ? cur : -1;
+    NSInteger p0 = (nParams > 0 && params[0] >= 0) ? params[0] : -1;
+    NSInteger p1 = (nParams > 1 && params[1] >= 0) ? params[1] : -1;
+
+    // Alternate screen: DECSET/DECRST 47/1047/1049. 1048l is a
+    // cursor restore, which moves the cursor — it ends a
+    // cluster like any other restore.
+    if (priv && (final == 'h' || final == 'l')) {
+        BOOL altMode = NO;
+        BOOL restoreCursor = NO;
+        for (NSUInteger k = 0; k < nParams; k++) {
+            if (params[k] == 47 || params[k] == 1047 || params[k] == 1049) altMode = YES;
+            if (params[k] == 1048 && final == 'l') restoreCursor = YES;
+        }
+        if (altMode) {
+            _altScreenActive = (final == 'h');
+            [self tx_resetClearCluster];
+            [out appendData:seq];
+            return;
+        }
+        if (!restoreCursor) {
+            [out appendData:seq]; // cursor-neutral mode set
+            return;
+        }
+        [self tx_endClearClusterInto:out];
+        [out appendData:seq];
         return;
     }
+    if (_altScreenActive) {
+        [out appendData:seq];
+        return;
+    }
+
+    BOOL continuing = NO;
+    switch (final) {
+        case 'J': { // ED: erase in display
+            NSInteger p = (p0 >= 0) ? p0 : 0;
+            if (p == 2 || p == 3) {
+                _clearEdSeen = YES;
+                continuing = YES;
+            } else if (p == 0) {
+                // Erase below the cursor: a full clear only from
+                // home (the screen/tmux clear form).
+                if (_clearHomeSeen) _clearEdSeen = YES;
+                continuing = YES;
+            }
+            break;
+        }
+        case 'H':
+        case 'f': { // CUP: home is row 1, column 1 (0 means 1)
+            NSInteger row = (p0 >= 0) ? p0 : 1;
+            NSInteger col = (p1 >= 0) ? p1 : 1;
+            if (row <= 1 && col <= 1) {
+                _clearHomeSeen = YES;
+                continuing = YES;
+            }
+            break;
+        }
+        case 'G': // CHA: column 1 keeps the cluster (row unchanged)
+            if (p0 < 0 || p0 <= 1) continuing = YES;
+            break;
+        case 'd': // VPA: row 1 is the home row
+            if (p0 < 0 || p0 <= 1) {
+                _clearHomeSeen = YES;
+                continuing = YES;
+            }
+            break;
+        case 'r': // DECSTBM: setting the scroll region homes the cursor
+            _clearHomeSeen = YES;
+            continuing = YES;
+            break;
+        case 'm': // SGR: the prompt's colours precede its text
+        case 'K': // EL: erase line, cursor unmoved
+        case 's': // save cursor
+        case 'h': // SM/RM (private handled above)
+        case 'l':
+            continuing = YES;
+            break;
+        default:
+            break;
+    }
+    if (continuing) {
+        [out appendData:seq];
+    } else {
+        [self tx_endClearClusterInto:out];
+        [out appendData:seq];
+    }
+}
+
+// One ESC sequence (single final byte, or intermediates plus a
+// final — charset designates and the like). RIS is a clear and
+// a home in one, and leaves the alternate screen.
+- (void)tx_handleEscSequence:(NSData *)seq final:(uint8_t)final into:(NSMutableData *)out {
+    if (seq.length == 2 && final == 'c') { // RIS
+        _altScreenActive = NO;
+        _clearHomeSeen = YES;
+        _clearEdSeen = YES;
+        [out appendData:seq];
+        return;
+    }
+    if (_altScreenActive) {
+        [out appendData:seq];
+        return;
+    }
+    BOOL continuing = NO;
+    if (seq.length == 2) {
+        switch (final) {
+            case '7': // save cursor
+            case '=': // keypad modes
+            case '>':
+            case '\\': // ST outside a string: inert
+            case 'H': // HTS: set tab stop
+                continuing = YES;
+                break;
+            default:
+                break;
+        }
+    } else {
+        // Intermediates: charset designates and friends are
+        // cursor-neutral, except DECALN (ESC # 8), which fills
+        // the screen — that one ends the cluster.
+        const uint8_t *b = (const uint8_t *)seq.bytes;
+        if (!(seq.length == 3 && b[1] == '#' && final == '8')) continuing = YES;
+    }
+    if (continuing) {
+        [out appendData:seq];
+    } else {
+        [self tx_endClearClusterInto:out];
+        [out appendData:seq];
+    }
+}
+
+// The guest byte stream with clear padding inserted. Bytes are
+// emitted as they are classified; only CSI and ESC-intermediate
+// sequences are held whole (they are short), so a sequence
+// split across chunks is classified in the chunk that completes
+// it and the padding lands in that same write, before whatever
+// draws next. Printable runs copy in bulk once the cluster
+// state is settled, so a large output costs one scan for ESC.
+- (NSData *)tx_transformedOutput:(NSData *)data {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger len = data.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:len + 16];
+    NSUInteger i = 0;
+    while (i < len) {
+        uint8_t c = bytes[i];
+        switch (_parseState) {
+            case TXOutputParseGround: {
+                if (c == 0x1B) {
+                    [_sequenceBuffer setLength:0];
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseEsc;
+                    i++;
+                } else if (c < 0x20 || c == 0x7F) {
+                    [self tx_endClearClusterInto:out];
+                    [out appendBytes:&c length:1];
+                    i++;
+                } else {
+                    if (_clearHomeSeen || _clearEdSeen) {
+                        [self tx_endClearClusterInto:out];
+                    }
+                    NSUInteger start = i;
+                    while (i < len) {
+                        uint8_t d = bytes[i];
+                        if (d == 0x1B || d < 0x20 || d == 0x7F) break;
+                        i++;
+                    }
+                    [out appendBytes:bytes + start length:i - start];
+                }
+                break;
+            }
+            case TXOutputParseEsc: {
+                if (c == '[') {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseCsi;
+                    i++;
+                } else if (c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_') {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    [out appendBytes:&c length:1];
+                    _stringIsOsc = (c == ']');
+                    _parseState = TXOutputParseString;
+                    i++;
+                } else if (c >= 0x20 && c <= 0x2F) {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseEscIntermediate;
+                    i++;
+                } else if (c >= 0x30 && c <= 0x7E) {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    [self tx_handleEscSequence:_sequenceBuffer final:c into:out];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                    i++;
+                } else if (c == 0x1B) {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    i++;
+                } else {
+                    // A control inside an escape: flush the ESC
+                    // and let the ground state take the byte.
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                }
+                break;
+            }
+            case TXOutputParseEscIntermediate: {
+                if (c >= 0x20 && c <= 0x2F) {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    i++;
+                } else if (c >= 0x30 && c <= 0x7E) {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    [self tx_handleEscSequence:_sequenceBuffer final:c into:out];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                    i++;
+                } else if (c == 0x1B) {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseEsc;
+                    i++;
+                } else {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                }
+                break;
+            }
+            case TXOutputParseCsi: {
+                if (c >= 0x40 && c <= 0x7E) {
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    [self tx_handleCSISequence:_sequenceBuffer final:c into:out];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                    i++;
+                } else if (c >= 0x20 && c <= 0x3F) {
+                    if (_sequenceBuffer.length < 512) {
+                        [_sequenceBuffer appendBytes:&c length:1];
+                    } else {
+                        // Pathologically long: flush what is held
+                        // as an opaque ending sequence and stream
+                        // the rest unclassified.
+                        [self tx_endClearClusterInto:out];
+                        [out appendData:_sequenceBuffer];
+                        [_sequenceBuffer setLength:0];
+                        [out appendBytes:&c length:1];
+                        _parseState = TXOutputParseCsiDiscard;
+                    }
+                    i++;
+                } else if (c == 0x1B) {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseEsc;
+                    i++;
+                } else {
+                    [out appendData:_sequenceBuffer];
+                    [_sequenceBuffer setLength:0];
+                    _parseState = TXOutputParseGround;
+                }
+                break;
+            }
+            case TXOutputParseCsiDiscard: {
+                if (c == 0x1B) {
+                    [_sequenceBuffer setLength:0];
+                    [_sequenceBuffer appendBytes:&c length:1];
+                    _parseState = TXOutputParseEsc;
+                    i++;
+                } else {
+                    [out appendBytes:&c length:1];
+                    i++;
+                    if (c >= 0x40 && c <= 0x7E) _parseState = TXOutputParseGround;
+                }
+                break;
+            }
+            case TXOutputParseString: {
+                [out appendBytes:&c length:1];
+                i++;
+                if (c == 0x1B) _parseState = TXOutputParseStringEsc;
+                else if (c == 0x07 && _stringIsOsc) _parseState = TXOutputParseGround;
+                break;
+            }
+            case TXOutputParseStringEsc: {
+                if (c == '\\') {
+                    [out appendBytes:&c length:1];
+                    i++;
+                    _parseState = TXOutputParseGround;
+                } else {
+                    // The string was aborted by a new escape: the
+                    // ESC is already emitted; classify what
+                    // follows as a fresh sequence.
+                    [_sequenceBuffer setLength:0];
+                    uint8_t esc = 0x1B;
+                    [_sequenceBuffer appendBytes:&esc length:1];
+                    _parseState = TXOutputParseEsc;
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+#pragma mark - Public API
+
+// One feed path for guest and host bytes. Guest bytes pass the
+// clear handling (tx_transformedOutput:) so a primary-screen
+// clear leaves the prompt on the last row; host bytes (the boot
+// clear) are written exactly as composed. The transform runs
+// before buffering, so the parser state advances in stream
+// order even while the surface is unsized; live output reaches
+// here only once the grid has reported its rows (the controller
+// holds it until then), so the padding always uses the live
+// row count.
+- (void)tx_feedOutput:(NSData *)data replay:(BOOL)replay transform:(BOOL)transform {
+    if (!data.length) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self tx_feedOutput:data replay:replay transform:transform];
+        });
+        return;
+    }
+    NSData *bytes = transform ? [self tx_transformedOutput:data] : data;
     if (!_surface || !_surfaceReady) {
         // Buffer until the surface is created and sized; cap it so
         // a long boot log fed before the first layout cannot grow
         // it without bound (keep the most recent 256 KiB).
-        [_pendingOutput appendData:data];
+        [_pendingOutput appendData:bytes];
         const NSUInteger cap = 256 * 1024;
         if (_pendingOutput.length > cap) {
             [_pendingOutput replaceBytesInRange:NSMakeRange(0, _pendingOutput.length - cap)
@@ -733,31 +1185,34 @@ static void TXGhosttyWriteClipboard(
         }
         return;
     }
-    ghostty_surface_write_buffer(_surface, (const uint8_t *)data.bytes, (uintptr_t)data.length);
+    if (replay) {
+        ghostty_surface_write_buffer_replay(_surface, (const uint8_t *)bytes.bytes, (uintptr_t)bytes.length);
+    } else {
+        ghostty_surface_write_buffer(_surface, (const uint8_t *)bytes.bytes, (uintptr_t)bytes.length);
+    }
     _needsFrame = YES;
+}
+
+- (void)feedGuestOutput:(NSData *)data {
+    [self tx_feedOutput:data replay:NO transform:YES];
 }
 
 // History into the terminal: same buffering as feedGuestOutput,
 // but parsed with write_buffer_replay, so the replies the bytes
 // would trigger (CPR/DA/OSC queries, title reports) are dropped
-// instead of reaching the guest as a second answer.
+// instead of reaching the guest as a second answer. The clear
+// handling still runs: the parser's alternate-screen state must
+// match the surface's after the replay, and a history that ends
+// on a cleared prompt lands it on the last row like live output.
 - (void)feedGuestOutputReplay:(NSData *)data {
-    if (!data.length) return;
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self feedGuestOutputReplay:data]; });
-        return;
-    }
-    if (!_surface || !_surfaceReady) {
-        [_pendingOutput appendData:data];
-        const NSUInteger cap = 256 * 1024;
-        if (_pendingOutput.length > cap) {
-            [_pendingOutput replaceBytesInRange:NSMakeRange(0, _pendingOutput.length - cap)
-                                      withBytes:NULL length:0];
-        }
-        return;
-    }
-    ghostty_surface_write_buffer_replay(_surface, (const uint8_t *)data.bytes, (uintptr_t)data.length);
-    _needsFrame = YES;
+    [self tx_feedOutput:data replay:YES transform:YES];
+}
+
+// Host-generated control bytes (the boot clear and its prompt
+// repositioning): no clear handling, so the boot prompt keeps
+// opening below the top buttons exactly as composed.
+- (void)feedHostOutput:(NSData *)data {
+    [self tx_feedOutput:data replay:NO transform:NO];
 }
 
 - (void)sendText:(NSString *)text {

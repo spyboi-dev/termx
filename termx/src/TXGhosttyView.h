@@ -80,8 +80,19 @@ typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
 @property (nonatomic, readonly) uint16_t viewportRows;
 
 // Guest console bytes into the terminal. Safe before the surface
-// exists: they are buffered and flushed once it is sized.
+// exists: they are buffered and flushed once it is sized. A
+// primary-screen clear in the stream (the `clear` command,
+// Ctrl+L) is padded with a cursor-down to the last grid row, so
+// the shell's fresh prompt lands just above the key row instead
+// of behind the status bar; the alternate screen is never
+// padded (see tx_transformedOutput: in the implementation).
 - (void)feedGuestOutput:(NSData *)data;
+
+// Host-generated terminal control bytes (the boot clear and its
+// prompt-row repositioning): written exactly as given, without
+// the guest clear handling, so the boot prompt keeps opening
+// below the top buttons.
+- (void)feedHostOutput:(NSData *)data;
 
 // Guest console bytes that are history, not live output (the boot
 // log replayed when the terminal first appears). Parsed the same
