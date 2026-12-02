@@ -26,7 +26,20 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    // The same dark glass as the sheet it pushes from; the white
+    // QR box stays white (the quiet zone scanners need).
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = [UIColor clearColor];
+    UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:effect];
+    glass.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [glass.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
 
     _whiteBox = [[UIView alloc] init];
     _whiteBox.translatesAutoresizingMaskIntoConstraints = NO;

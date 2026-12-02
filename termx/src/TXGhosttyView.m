@@ -1742,11 +1742,13 @@ static NSString *TXCleanCopiedText(NSString *text) {
 // did: the fw46-fix build still showed no sheet on a pairing-URL
 // tap. So when the probe finds nothing, a text fallback runs: the
 // tap is mapped to a grid cell from the cell size Ghostty
-// reports (CELL_SIZE), the visible rows are joined across soft
-// wraps, and the URL whose span holds the tapped cell wins. It
-// reads the same text the user sees, fragment included, so a
-// wrapped pairing URL resolves whole from either row. Both
-// paths log, so the next engine log says which one answered.
+// reports (CELL_SIZE), the cell is located in the logical lines
+// Ghostty formats (soft wraps already joined by its formatter),
+// and the URL whose span holds the tapped cell wins. It reads
+// the same text the user sees, fragment included, so a wrapped
+// pairing URL resolves whole from either row, and the match is
+// bounded to the link itself so following text never joins it.
+// Both paths log, so the next engine log says which one answered.
 // The caller (the tap handler) shows the Open URL sheet for a
 // URL and does the normal tap-to-focus otherwise, so a plain tap
 // on non-link text never opens anything.
@@ -1776,12 +1778,18 @@ static NSString *TXCleanCopiedText(NSString *text) {
     return fallback;
 }
 
-// The visible screen's rows as Ghostty formats them, untrimmed:
-// one string per viewport row, padded to the row count. The
-// trimmed visibleScreenText cannot tell a wrapped row (full to
-// the last column) from a short one, and the join below needs
-// exactly that.
-- (NSArray<NSString *> *)tx_rawVisibleScreenRows {
+// The visible screen as logical lines, as Ghostty formats them.
+// ghostty_surface_read_text unwraps: its formatter joins
+// soft-wrapped rows using the real per-row wrap flag and emits a
+// newline only at a hard line break, so splitting on "\n" yields
+// whole logical lines — a wrapped pairing URL arrives joined, and
+// the next log line (t3's "[09:39:32.450] ...") stays its own
+// line. Nothing here re-joins lines: an earlier version treated
+// each piece as a viewport row and glued a "full" piece to the
+// next, which attached the next line's timestamp to a pairing
+// token. The row span of each line is derived below from its
+// cell count instead.
+- (NSArray<NSString *> *)tx_visibleLogicalLineTexts {
     if (!_surface || _viewportColumns == 0 || _viewportRows == 0) return @[];
     ghostty_selection_s sel;
     memset(&sel, 0, sizeof(sel));
@@ -1804,15 +1812,13 @@ static NSString *TXCleanCopiedText(NSString *text) {
                                         encoding:NSUTF8StringEncoding] ?: @"";
     }
     ghostty_surface_free_text(_surface, &text);
-    NSMutableArray<NSString *> *rows = [[result componentsSeparatedByString:@"\n"] mutableCopy];
-    while (rows.count < _viewportRows) [rows addObject:@""];
-    return rows;
+    return [result componentsSeparatedByString:@"\n"];
 }
 
-// A row's width in terminal cells: one per composed character,
-// two for East Asian wide scalars. URLs are ASCII, so this is
-// exact where it matters; wide text only has to not break the
-// wrapped-row test below.
+// A string's width in terminal cells: one per composed
+// character, two for East Asian wide scalars. URLs are ASCII,
+// so this is exact where it matters; wide text only has to not
+// break the row-span computation below.
 static NSUInteger TXCellCountOfString(NSString *string) {
     __block NSUInteger cells = 0;
     [string enumerateSubstringsInRange:NSMakeRange(0, string.length)
@@ -1866,38 +1872,142 @@ static NSUInteger TXCharOffsetForCellColumn(NSString *row, NSUInteger col) {
     return offset;
 }
 
-// The visible screen as logical lines: soft-wrapped rows joined
-// (a row full to the last column continues on the next), each
-// line carrying its row segments so a (row, column) tap maps to
-// a character offset in the joined text. Ghostty's own link
-// matching joins wraps the same way (selectLine across
-// soft-wrapped rows); this is the app-side mirror for the
-// fallback and the auto-capture scan.
+// The visible screen as logical lines with their viewport-row
+// spans. Ghostty already joined the soft wraps (see
+// tx_visibleLogicalLineTexts), so each line's text is final; what
+// the tap mapping still needs is which viewport rows a line
+// covers. A wrapped row holds exactly _viewportColumns cells and
+// the final row holds the remainder, so a line of C cells spans
+// ceil(C / columns) rows (one row minimum, for a blank line).
+// Each line carries one segment per spanned row — the row index
+// and the cell offset where that row starts in the line — so a
+// (row, column) tap maps to a cell offset, then to a character
+// offset in the line text.
 - (NSArray<NSDictionary *> *)tx_logicalLines {
-    NSArray<NSString *> *rows = [self tx_rawVisibleScreenRows];
+    if (_viewportColumns == 0) return @[];
+    NSArray<NSString *> *texts = [self tx_visibleLogicalLineTexts];
     NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
-    NSMutableString *current = nil;
-    NSMutableArray<NSDictionary *> *segments = nil;
-    for (NSUInteger r = 0; r < rows.count; r++) {
-        NSString *row = rows[r];
-        if (!current) {
-            current = [NSMutableString string];
-            segments = [NSMutableArray array];
+    NSUInteger startRow = 0;
+    for (NSString *text in texts) {
+        NSUInteger cells = TXCellCountOfString(text);
+        NSUInteger span = (cells + _viewportColumns - 1) / _viewportColumns;
+        if (span == 0) span = 1;
+        NSMutableArray<NSDictionary *> *segments = [NSMutableArray array];
+        for (NSUInteger k = 0; k < span; k++) {
+            [segments addObject:@{ @"row": @(startRow + k),
+                                   @"cellStart": @(k * _viewportColumns) }];
         }
-        [segments addObject:@{ @"row": @(r), @"start": @(current.length), @"text": row }];
-        [current appendString:row];
-        BOOL wrapped = TXCellCountOfString(row) >= _viewportColumns;
-        if (!wrapped || r + 1 >= rows.count) {
-            [lines addObject:@{ @"text": [current copy], @"segments": [segments copy] }];
-            current = nil;
-            segments = nil;
-        }
+        [lines addObject:@{ @"text": text, @"segments": [segments copy] }];
+        startRow += span;
     }
     return lines;
 }
 
+// The longest prefix of a detector match that is a valid link
+// (RFC 3986 character rules). NSDataDetector over-matches when
+// text follows a URL with no space: it swallowed a following
+// "[09:39:32.450]" log timestamp into a pairing URL's fragment,
+// and the pairing page rejected the token. So the match is
+// bounded here: it ends at the first character outside the URL
+// set — unreserved, sub-delims, and ": @ / ? # %" — with "["
+// and "]" allowed only inside the authority (an IPv6 literal),
+// never in a path, query, or fragment. Trailing prose
+// punctuation and unbalanced closers are trimmed, as is a
+// dangling "%" or half a percent-encoding. The captured link is
+// exactly the link, nothing after it.
+static NSString *TXBoundedLinkString(NSString *candidate) {
+    NSUInteger length = candidate.length;
+    if (length == 0) return candidate;
+    // The authority region: after "://" up to the first "/", "?",
+    // or "#". No "://" (an email), no authority, no brackets.
+    NSRange scheme = [candidate rangeOfString:@"://"];
+    NSUInteger authorityStart = NSNotFound;
+    NSUInteger authorityEnd = NSNotFound;
+    if (scheme.location != NSNotFound) {
+        authorityStart = scheme.location + scheme.length;
+        authorityEnd = length;
+        for (NSUInteger i = authorityStart; i < length; i++) {
+            unichar c = [candidate characterAtIndex:i];
+            if (c == '/' || c == '?' || c == '#') {
+                authorityEnd = i;
+                break;
+            }
+        }
+    }
+    static NSCharacterSet *allowedSet = nil;
+    static NSCharacterSet *alphanumericSet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowedSet = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?#%"];
+        alphanumericSet = [NSCharacterSet alphanumericCharacterSet];
+    });
+    NSUInteger end = 0;
+    NSUInteger i = 0;
+    while (i < length) {
+        NSRange composed = [candidate rangeOfComposedCharacterSequenceAtIndex:i];
+        unichar c = [candidate characterAtIndex:i];
+        BOOL ok;
+        if (c < 0x80) {
+            ok = [allowedSet characterIsMember:c];
+            if (!ok && (c == '[' || c == ']') &&
+                authorityStart != NSNotFound &&
+                i >= authorityStart && i < authorityEnd) {
+                ok = YES;
+            }
+        } else {
+            ok = [alphanumericSet characterIsMember:c];
+        }
+        if (!ok) break;
+        i = composed.location + composed.length;
+        end = i;
+    }
+    NSString *bounded = [candidate substringToIndex:end];
+    // Trim trailing prose punctuation and unbalanced closers.
+    static NSCharacterSet *trimSet = nil;
+    static dispatch_once_t trimOnceToken;
+    dispatch_once(&trimOnceToken, ^{
+        trimSet = [NSCharacterSet characterSetWithCharactersInString:@".,;:!?'\""];
+    });
+    while (bounded.length > 0) {
+        unichar last = [bounded characterAtIndex:bounded.length - 1];
+        if ([trimSet characterIsMember:last]) {
+            bounded = [bounded substringToIndex:bounded.length - 1];
+            continue;
+        }
+        unichar opener = 0;
+        if (last == ')') opener = '(';
+        else if (last == ']') opener = '[';
+        else if (last == '}') opener = '{';
+        if (opener == 0) break;
+        NSUInteger opens = 0, closes = 0;
+        for (NSUInteger j = 0; j < bounded.length; j++) {
+            unichar c = [bounded characterAtIndex:j];
+            if (c == opener) opens++;
+            else if (c == last) closes++;
+        }
+        if (closes <= opens) break;
+        bounded = [bounded substringToIndex:bounded.length - 1];
+    }
+    // A dangling "%" or half a percent-encoding at the end.
+    if ([bounded hasSuffix:@"%"]) {
+        bounded = [bounded substringToIndex:bounded.length - 1];
+    } else if (bounded.length >= 2 &&
+               [bounded characterAtIndex:bounded.length - 2] == '%') {
+        unichar last = [bounded characterAtIndex:bounded.length - 1];
+        BOOL hex = (last >= '0' && last <= '9') ||
+                   (last >= 'a' && last <= 'f') ||
+                   (last >= 'A' && last <= 'F');
+        if (hex) bounded = [bounded substringToIndex:bounded.length - 2];
+    }
+    return bounded;
+}
+
 // Link matches in a logical line (NSDataDetector: URLs and
-// emails, fragments included), as {range, text} pairs in order.
+// emails, fragments included), each bounded to the link itself
+// (TXBoundedLinkString), as {range, text} pairs in order. The
+// range covers the bounded text, so a tap past the link's real
+// end never counts as a tap on the link.
 static NSArray<NSDictionary *> *TXLinkMatchesInLine(NSString *line) {
     if (line.length == 0) return @[];
     static NSDataDetector *detector = nil;
@@ -1909,17 +2019,18 @@ static NSArray<NSDictionary *> *TXLinkMatchesInLine(NSString *line) {
     NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
     for (NSTextCheckingResult *match in [detector matchesInString:line options:0 range:NSMakeRange(0, line.length)]) {
         if (match.resultType != NSTextCheckingTypeLink) continue;
-        NSString *text = [line substringWithRange:match.range];
+        NSString *text = TXBoundedLinkString([line substringWithRange:match.range]);
         if (text.length == 0) continue;
-        [matches addObject:@{ @"range": [NSValue valueWithRange:match.range], @"text": text }];
+        NSRange range = NSMakeRange(match.range.location, text.length);
+        [matches addObject:@{ @"range": [NSValue valueWithRange:range], @"text": text }];
     }
     return matches;
 }
 
 // The text fallback for the link probe: map the tap to a cell,
-// join the wrapped rows, and return the link whose span holds
-// the tapped cell. Nil when the geometry is unknown (no cell
-// size reported yet) or no link holds the cell.
+// locate it in its logical line, and return the link whose span
+// holds the tapped cell. Nil when the geometry is unknown (no
+// cell size reported yet) or no link holds the cell.
 - (NSString *)tx_linkURLFromScreenTextAtPoint:(CGPoint)point {
     if (_viewportColumns == 0 || _viewportRows == 0) return nil;
     CGFloat scale = [UIScreen mainScreen].scale;
@@ -1958,8 +2069,8 @@ static NSArray<NSDictionary *> *TXLinkMatchesInLine(NSString *line) {
     for (NSDictionary *line in [self tx_logicalLines]) {
         for (NSDictionary *segment in line[@"segments"]) {
             if ([segment[@"row"] integerValue] != row) continue;
-            NSUInteger offsetInLine = [segment[@"start"] unsignedIntegerValue] +
-                TXCharOffsetForCellColumn(segment[@"text"], (NSUInteger)col);
+            NSUInteger cellOffset = [segment[@"cellStart"] unsignedIntegerValue] + (NSUInteger)col;
+            NSUInteger offsetInLine = TXCharOffsetForCellColumn(line[@"text"], cellOffset);
             for (NSDictionary *match in TXLinkMatchesInLine(line[@"text"])) {
                 NSRange range = [match[@"range"] rangeValue];
                 if (offsetInLine >= range.location && offsetInLine < range.location + range.length) {

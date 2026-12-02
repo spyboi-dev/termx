@@ -1,8 +1,9 @@
 // The "Open URL" bottom sheet, Swipterm's shape (Swipterm/Shared/OpenURLPrompt.swift).
 // The content is a scroll view holding a vertical stack: the URL pill, the
-// "Actions" header, and the Actions group. The sheet is a systemGroupedBackground
-// sheet; the pill and the group are secondarySystemGroupedBackground, the
-// Form's grouped look. The height is a custom detent fitted to the content
+// "Actions" header, and the Actions group. The sheet is dark Liquid Glass
+// over the terminal, like the app's glass buttons: a glass background, the
+// pill and the group as glass surfaces, primary text, blue action tint.
+// The height is a custom detent fitted to the content
 // (Swipterm's .height(formHeight)); when the QR code screen is on top the
 // detent grows to fit the QR square.
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -10,6 +11,34 @@
 
 #import "TXQRCodeViewController.h"
 #import <SafariServices/SafariServices.h>
+
+// A Liquid Glass surface, the same regular glass the terminal's
+// key row uses (TXLiquidGlassEffectView in TerminalViewController).
+static UIVisualEffectView *TXSheetGlassView(void) {
+    UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+    UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
+    effectView.translatesAutoresizingMaskIntoConstraints = NO;
+    return effectView;
+}
+
+// A rounded glass container: the glass pinned inside a clipping
+// container so the effect takes the corner radius.
+static UIView *TXSheetGlassContainer(CGFloat cornerRadius) {
+    UIView *container = [[UIView alloc] init];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    container.backgroundColor = [UIColor clearColor];
+    container.layer.cornerRadius = cornerRadius;
+    container.clipsToBounds = YES;
+    UIVisualEffectView *glass = TXSheetGlassView();
+    [container addSubview:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [glass.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    return container;
+}
 
 // The Form's section insets, the row height, and the section corner radius.
 static const CGFloat kTXOpenURLSideMargin = 20.0;
@@ -61,7 +90,7 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
         UIImage *chevron = [UIImage systemImageNamed:@"chevron.right"];
         _chevronView = [[UIImageView alloc] initWithImage:chevron];
         _chevronView.translatesAutoresizingMaskIntoConstraints = NO;
-        _chevronView.tintColor = [UIColor systemGrayColor];
+        _chevronView.tintColor = [UIColor tertiaryLabelColor];
         _chevronView.contentMode = UIViewContentModeScaleAspectFit;
         [self addSubview:_chevronView];
     }
@@ -93,7 +122,7 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
-    self.backgroundColor = highlighted ? [UIColor colorWithWhite:1.0 alpha:0.06] : [UIColor clearColor];
+    self.backgroundColor = highlighted ? [UIColor colorWithWhite:1.0 alpha:0.08] : [UIColor clearColor];
 }
 
 @end
@@ -114,7 +143,19 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    // Dark glass over the terminal, whatever the system appearance:
+    // the glass, the nav bar, and the dynamic colors all resolve
+    // dark, so the sheet never renders flat light gray.
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = [UIColor clearColor];
+    UIVisualEffectView *glass = TXSheetGlassView();
+    [self.view addSubview:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [glass.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
     [self tx_buildContent];
 }
 
@@ -156,13 +197,9 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
         [_stackView.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor],
     ]];
 
-    // The URL pill: the URL, wrapped, in secondary gray, selectable
+    // The URL pill: the URL, wrapped, on glass, selectable
     // (Swipterm's .textSelection(.enabled)).
-    UIView *urlPill = [[UIView alloc] init];
-    urlPill.translatesAutoresizingMaskIntoConstraints = NO;
-    urlPill.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    urlPill.layer.cornerRadius = kTXOpenURLCornerRadius;
-    urlPill.clipsToBounds = YES;
+    UIView *urlPill = TXSheetGlassContainer(kTXOpenURLCornerRadius);
     UITextView *urlView = [[UITextView alloc] init];
     urlView.translatesAutoresizingMaskIntoConstraints = NO;
     urlView.editable = NO;
@@ -170,7 +207,7 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
     urlView.scrollEnabled = NO;
     urlView.backgroundColor = [UIColor clearColor];
     urlView.text = self.url.absoluteString;
-    urlView.textColor = [UIColor secondaryLabelColor];
+    urlView.textColor = [UIColor labelColor];
     urlView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     urlView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     urlView.textContainer.lineFragmentPadding = 0;
@@ -193,14 +230,10 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
     [_stackView addArrangedSubview:actionsWrap];
     [_stackView setCustomSpacing:20.0 afterView:urlPill];
 
-    // The Actions group: the rows, separated by hairlines inset to the
-    // label's leading edge. The group clips to its rounded corners, so a
-    // highlighted row never sticks out past them.
-    UIView *actionsGroup = [[UIView alloc] init];
-    actionsGroup.translatesAutoresizingMaskIntoConstraints = NO;
-    actionsGroup.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    actionsGroup.layer.cornerRadius = kTXOpenURLCornerRadius;
-    actionsGroup.clipsToBounds = YES;
+    // The Actions group: the rows on glass, separated by hairlines
+    // inset to the label's leading edge. The group clips to its
+    // rounded corners, so a highlighted row never sticks out past them.
+    UIView *actionsGroup = TXSheetGlassContainer(kTXOpenURLCornerRadius);
     UIStackView *groupStack = [[UIStackView alloc] init];
     groupStack.translatesAutoresizingMaskIntoConstraints = NO;
     groupStack.axis = UILayoutConstraintAxisVertical;

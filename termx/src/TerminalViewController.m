@@ -3421,15 +3421,18 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     TXOpenURLSheetViewController *sheet = [[TXOpenURLSheetViewController alloc] initWithURL:url];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sheet];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    // Blend the nav bar into the sheet background, so the title sits
-    // on the same dark gray as the rest of the sheet.
+    // Dark Liquid Glass over the terminal: the whole sheet resolves
+    // dark, the nav bar is transparent so the title sits on the
+    // sheet's glass, and each screen provides its own glass
+    // background (the sheet VC and the QR screen).
+    nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
-    appearance.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    [appearance configureWithTransparentBackground];
     appearance.shadowColor = [UIColor clearColor];
     nav.navigationBar.standardAppearance = appearance;
     nav.navigationBar.scrollEdgeAppearance = appearance;
     nav.navigationBar.compactAppearance = appearance;
-    nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    nav.view.backgroundColor = [UIColor clearColor];
     [sheet tx_updateSheetDetents];
     if (autoCaptured) _autoPresentedSheet = sheet;
     [self presentViewController:nav animated:YES completion:nil];

@@ -221,16 +221,18 @@ typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
 //
 // When the Ghostty probe finds nothing, a text fallback runs: the
 // point is mapped to a grid cell from the cell size Ghostty
-// reports, the visible rows are joined across soft wraps, and the
-// URL whose span holds the tapped cell wins. The probe's chain
+// reports, the cell is located in its logical line (Ghostty's
+// formatter joins soft wraps), and the URL whose span holds the
+// tapped cell wins. The probe's chain
 // (mods, the link-refresh gate, the preview gate, the action) can
 // fail silently; the fallback cannot — it reads the same text the
 // user sees, fragment included.
 - (NSString *)linkURLAtPoint:(CGPoint)point;
 
 // The http/https URLs on the visible screen, in reading order,
-// duplicates removed. Wrapped rows are joined first, so a pairing
-// URL split across two rows reads whole, fragment included. The
+// duplicates removed. Ghostty's formatter joins soft-wrapped rows,
+// so a pairing URL split across two rows reads whole, fragment
+// included, and each match is bounded to the link itself. The
 // controller's auto-capture scans this after output settles: a
 // tool printing a pairing URL surfaces the Open URL sheet without
 // a tap, the way Swipterm's sheet pops when its guest opens a URL.
