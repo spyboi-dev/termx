@@ -15,6 +15,7 @@
 #import "TXStikJITCoordinator.h"
 #import "TXTerminalShortcut.h"
 #import "TXTheme.h"
+#import "TXHaptics.h"
 #import <CoreLocation/CoreLocation.h>
 
 // NSUserDefaults key for the Haptics toggle. Default YES (see
@@ -117,7 +118,6 @@ typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
 @property (nonatomic, strong) UISwitch *hapticsSwitch;
 // Light tap for row taps and the background switch; created once
 // and prepared after each use.
-@property (nonatomic, strong) UIImpactFeedbackGenerator *rowHaptic;
 @end
 
 @implementation TXSettingsViewController
@@ -133,8 +133,6 @@ typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.backgroundColor = TXThemeBackgroundColor();
-    self.rowHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [self.rowHaptic prepare];
     // Haptics default on; registerDefaults leaves the key
     // unwritten until the user toggles it.
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{kTXHapticsEnabledDefaultsKey: @YES}];
@@ -160,8 +158,7 @@ typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
 }
 
 - (void)rowHapticTap {
-    [self.rowHaptic impactOccurred];
-    [self.rowHaptic prepare];
+    [TXHaptics impactLight];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -433,15 +430,18 @@ typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
 }
 
 - (void)backgroundSwitchChanged:(UISwitch *)sender {
-    [self rowHapticTap];
+    [TXHaptics selection];
     [[TXBackgroundKeepAlive shared] setEnabled:sender.isOn];
     // Refresh the "Needs Location Always" detail for the new state.
     [self.tableView reloadData];
 }
 
 - (void)hapticsSwitchChanged:(UISwitch *)sender {
-    [self rowHapticTap];
+    // Tick on both edges: before applying off (after, the gate
+    // would silence it), after applying on.
+    if (!sender.isOn) [TXHaptics selection];
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kTXHapticsEnabledDefaultsKey];
+    if (sender.isOn) [TXHaptics selection];
 }
 
 #pragma mark - Reset guest data
@@ -458,6 +458,7 @@ typedef NS_ENUM(NSInteger, TXSettingsStatisticsRow) {
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         (void)action;
+        [TXHaptics warning];
         [weakSelf resetGuestData];
     }]];
     [self presentViewController:alert animated:YES completion:nil];

@@ -10,6 +10,7 @@
 #import "TXOpenURLSheetViewController.h"
 
 #import "TXQRCodeViewController.h"
+#import "TXHaptics.h"
 #import <SafariServices/SafariServices.h>
 
 // A Liquid Glass surface, the same regular glass the terminal's
@@ -128,6 +129,7 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 @end
 
 @implementation TXOpenURLSheetViewController {
+    BOOL _didPopHaptic;
     UIScrollView *_scrollView;
     UIStackView *_stackView;
 }
@@ -139,6 +141,18 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
     self.navigationItem.title = @"Open URL";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     return self;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // The pop lands with a light impact, once per presentation:
+    // a tap-opened sheet and a link auto-capture pop both come
+    // through here, and returning from the QR screen (or a
+    // tx_updateURL: refresh) must not fire it again.
+    if (!_didPopHaptic) {
+        _didPopHaptic = YES;
+        [TXHaptics impactLight];
+    }
 }
 
 - (void)viewDidLoad {
@@ -287,9 +301,12 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 // Open: a web URL opens in an in-app Safari view on top of the sheet
 // (Swipterm's SafariView); any other URL is handed to the system.
 - (void)tx_openInApp {
+    [TXHaptics selection];
     if ([self tx_isWebURL]) {
         SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:self.url];
-        [self presentViewController:safari animated:YES completion:nil];
+        [self presentViewController:safari animated:YES completion:^{
+            [TXHaptics success];
+        }];
     } else {
         [self tx_dismissAndOpenURL:self.url];
     }
@@ -297,17 +314,21 @@ static const CGFloat kTXOpenURLGrabberAllowance = 24.0;
 
 // Open in Safari: dismiss the sheet, then hand the URL to the system.
 - (void)tx_openInSafari {
+    [TXHaptics selection];
     [self tx_dismissAndOpenURL:self.url];
 }
 
 - (void)tx_showQRCode {
+    [TXHaptics selection];
     TXQRCodeViewController *qr = [[TXQRCodeViewController alloc] initWithURL:self.url];
     [self.navigationController pushViewController:qr animated:YES];
 }
 
 - (void)tx_dismissAndOpenURL:(NSURL *)url {
     [self.navigationController dismissViewControllerAnimated:YES completion:^{
-        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+            if (success) [TXHaptics success];
+        }];
     }];
 }
 

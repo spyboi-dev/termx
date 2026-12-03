@@ -1,6 +1,7 @@
 // TXStartupViewController - see the header.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "TXStartupViewController.h"
+#import "TXHaptics.h"
 #import "KernEngine.h"
 #import "TXAboutViewController.h"
 #import "TXLog.h"
@@ -475,6 +476,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             self.lastRateTime = nil;
             self.lastRate = 0;
         }
+    }
+    // The guest reached the prompt: one success haptic on the
+    // boot transition (the terminal presents right after; it
+    // does not fire its own, or the two would double).
+    if (currentState == TermXStateRunning &&
+        (self.previousState == TermXStateBooting || self.previousState == TermXStateDownloading)) {
+        [TXHaptics success];
     }
     self.previousState = currentState;
     NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.startTime];
@@ -1033,6 +1041,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // stays clear, so the next poll tick shows the sheet then.
     if (self.presentedViewController) return;
     self.bootFailureSheetShown = YES;
+    [TXHaptics error];
     // The existing status text, capped the same way as the reason
     // label in refreshHeader: it can carry a raw console line.
     NSString *reason = engine.statusText ?: @"Something failed — check the log for the exact reason.";
@@ -1082,6 +1091,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     } else {
         [sheet addAction:[UIAlertAction actionWithTitle:@"Reinstall image" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
             (void)action;
+            [TXHaptics warning];
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
@@ -1353,6 +1363,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             (void)action;
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
+            [TXHaptics selection];
             [KernEngine setDataDiskGiB:[size integerValue]];
             TXLogEngine(@"Data disk size set to %@ GiB for this install", size);
             [[KernEngine shared].flow resetForInstall];
@@ -1392,6 +1403,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         (void)action;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        [TXHaptics warning];
         NSString *error = nil;
         if (![[KernEngine shared] eraseDataDiskWithError:&error]) {
             // A silent log line is not enough: the user tapped

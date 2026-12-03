@@ -7,6 +7,7 @@
 // view; guest output before then is buffered and flushed once the
 // surface is sized.
 #import "TXGhosttyView.h"
+#import "TXHaptics.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <string.h>
@@ -1565,6 +1566,8 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
                 _pinchFontSize = next;
                 TXSetTermFontSize(_pinchFontSize);
                 _pinchDidZoom = YES;
+                // One selection tick per zoom step taken.
+                [TXHaptics selection];
             }
             break;
         }
@@ -1809,8 +1812,14 @@ static uint32_t TXUnshiftedCodepointForGhosttyKey(ghostty_input_key_e key) {
     if (fabs(_scrollMomentumVelocityY) < 50) {
         [self tx_stopScrollMomentum];
         // Settle only the smooth-scroll path: a captured mouse
-        // has no smooth-scroll fraction to settle.
-        if (![self isMouseCaptured]) [self tx_settleScrollToRow];
+        // has no smooth-scroll fraction to settle. The flick
+        // coming to rest on a row lands with one light impact
+        // (momentum only — a slow drag's settle stays silent,
+        // or every scroll would tap).
+        if (![self isMouseCaptured]) {
+            [self tx_settleScrollToRow];
+            [TXHaptics impactLight];
+        }
         return;
     }
     CGFloat scale = [UIScreen mainScreen].scale;

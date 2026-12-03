@@ -1,6 +1,7 @@
 // TXGhosttyConfigViewController - see the header.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "TXGhosttyConfigViewController.h"
+#import "TXHaptics.h"
 
 #import "TXConfig.h"
 #import "TXGhosttyView.h"
@@ -161,6 +162,7 @@ static UIView *TXThemeSwatchView(TXTerminalTheme theme, BOOL selected) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == TXGhosttyConfigSectionFont && indexPath.row == 1) {
+        [TXHaptics selection];
         [self.terminalOutput setFontSize:TXConfigTermFontSizeDefault];
         [self.tableView reloadData];
     } else if (indexPath.section == TXGhosttyConfigSectionTheme) {
@@ -181,12 +183,14 @@ static UIView *TXThemeSwatchView(TXTerminalTheme theme, BOOL selected) {
             [self presentViewController:alert animated:YES completion:nil];
             return;
         }
+        [TXHaptics selection];
         [self.terminalOutput reloadConfig];
         [self.tableView reloadData];
     }
 }
 
 - (void)fontSizeStepperChanged:(UIStepper *)sender {
+    [TXHaptics selection];
     [self.terminalOutput setFontSize:sender.value];
     [self.tableView reloadData];
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,

@@ -1,6 +1,7 @@
 // TXJITDetailViewController - see the header.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "TXJITDetailViewController.h"
+#import "TXHaptics.h"
 
 #import "TXLog.h"
 #import "TXOnDevicePairing.h"
@@ -327,6 +328,7 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
     if (indexPath.section == TXJITSectionMethod) {
         TXStikJITMethod method = (TXStikJITMethod)indexPath.row;
         if ([self isLiveContainer] && method == TXStikJITMethodBuiltInStikJIT) return;
+        if (method != coordinator.selectedMethod) [TXHaptics selection];
         [coordinator setSelectedMethod:method];
         [self.tableView reloadData];
         return;
@@ -438,6 +440,7 @@ typedef NS_ENUM(NSInteger, TXJITSection) {
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         (void)action;
+        [TXHaptics warning];
         [[TXStikJITCoordinator shared] resetCachedDDIWithCompletion:
             ^(BOOL success, NSString *statusText) {
             (void)success;

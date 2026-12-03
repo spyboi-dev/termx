@@ -2,10 +2,10 @@
 //
 // The terminal screen follows NewTerm 3's model (hbang/NewTerm, Apache-2.0):
 // a scrolling terminal, system monospace font, and the keyboard toolbar
-// above the software keyboard: Ctrl, Alt, Shift, Esc, Tab, More, Backspace,
-// Return, Left, Right and hide-keyboard on the primary row (11 keys, 33 pt);
-// Home, End, PgUp, PgDn, Del, Copy, Paste, Find, Fn, Up and Down on the secondary
-// row; F1-F12 on a horizontally scrolling Fn row. Alt prefixes ESC to the
+// above the software keyboard: one horizontally scrolling chain of circular
+// glass keys — Ctrl, Alt, Shift, Esc, Tab, Up, Down, Left, Right, Backspace,
+// Return, Paste and Copy visible without scrolling, then Home, End, PgUp,
+// PgDn, Del, Find, F1-F12 and hide-keyboard a swipe away. Alt prefixes ESC to the
 // next input, the standard terminal behaviour (Emacs, tmux, readline).
 // The terminal itself is Ghostty (libghostty) now, not the old hand-
 // rolled vt.c + UITextView: TXGhosttyView owns the Ghostty surface and
@@ -29,6 +29,7 @@
 #import "KernEngine.h"
 #import "TXConfig.h"
 #import "TXGhosttyView.h"
+#import "TXHaptics.h"
 #import "TXLog.h"
 #import "TXTerminalTheme.h"
 #import "TXAboutViewController.h"
@@ -46,6 +47,10 @@
 // The sidebar panel is 72% of the screen width, Swipterm's
 // partial-width panel, so the terminal peeks on the right.
 static const CGFloat kTXSidebarWidthFraction = 0.72;
+
+// The gap between keys in the scrolling key chain. The chain's
+// haptic detents tick once per key pitch (diameter + this gap).
+static const CGFloat kTXKeyChainSpacing = 2;
 
 @interface TerminalViewController () <KernEngineDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate, TXTerminalSessionManagerDelegate, UIDocumentPickerDelegate, UIEditMenuInteractionDelegate>
 // Chrome helpers (Sessions section): haptics.
@@ -255,17 +260,16 @@ static const CGFloat kTXSidebarWidthFraction = 0.72;
 @end
 
 // Liquid Glass for the custom views that really need it: the
-// key row toolbar. Apple's doc says standard bars and buttons pick
+// find bar. Apple's doc says standard bars and buttons pick
 // up Liquid Glass automatically, and custom backgrounds only
 // interfere — so the buttons inside a glass surface are plain
 // icons, never glass buttons of their own, and a button standing
 // alone over the terminal is a glass button itself:
 // glass on glass is the double ring the user saw (a glass
-// container's edge plus the button's own glass edge). The key row
-// is one glass surface (the toolbar); the keys on it are plain
-// tinted icons with no glass of their own (see keyButton:).
-// The sidebar is not glass any more: it is pure black, the Grok
-// sidebar's shape.
+// container's edge plus the button's own glass edge). The key
+// chain has no glass surface behind it — each key is its own
+// glass button (see keyButton:). The sidebar is not glass any
+// more: it is pure black, the Grok sidebar's shape.
 static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
     UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -280,8 +284,6 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIButton *_ctrlButton;
     UIButton *_altButton;
     UIButton *_shiftButton;
-    UIButton *_moreButton;
-    UIButton *_fnButton;
     BOOL _ctrlLatched;
     BOOL _altLatched;
     BOOL _shiftLatched;
@@ -295,8 +297,16 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     CFAbsoluteTime _ctrlLastTapAt;
     CFAbsoluteTime _altLastTapAt;
     CFAbsoluteTime _shiftLastTapAt;
-    UIStackView *_secondaryRow;
-    UIScrollView *_fnRow;
+    UIScrollView *_keyScrollView; // the one scrolling key chain
+    UIStackView *_keyChainStack; // every key, in chain order
+    NSInteger _keyChainTickIndex; // key under the finger at the last slide tick
+    CGFloat _keyChainLastTouchX; // finger x in the chain, latest pan point
+    UIButton *_keyChainHighlightedButton; // key highlighted under the finger while sliding
+    NSTimer *_keyChainTimer; // drives edge auto-scroll and flick momentum
+    CGFloat _keyChainAutoScrollRate; // pt/s while the finger holds an edge zone, 0 = off
+    CGFloat _keyChainVelocity; // pt/s of flick momentum, 0 = none
+    CFTimeInterval _keyChainLastFrameAt; // last chain timer frame, for dt
+    BOOL _bootFailureHapticFired; // boot-failure haptic already fired for this Failed entry
     NSLayoutConstraint *_toolbarBottom;
     UIView *_toolbar; // the key-row bar; the grid runs behind it
     BOOL _didClearScreenOnBoot; // clear-on-boot already done for this terminal instance
@@ -336,15 +346,9 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     TXEdgeFadeView *_bottomEdgeFadeView;
     NSTimer *_repeatTimer; // arrow key repeat (NewTerm 2.4: hold to repeat)
     ghostty_input_key_e _repeatKey; // the arrow key being repeated
-    UIImpactFeedbackGenerator *_keyHaptic;  // light tap on key presses
-    UIImpactFeedbackGenerator *_bellHaptic; // medium tap when the guest rings BEL
-    UIImpactFeedbackGenerator *_chromeLightHaptic; // light tap on chrome buttons
-    UIImpactFeedbackGenerator *_chromeMediumHaptic; // medium tap on session create/close
-    UISelectionFeedbackGenerator *_chromeSelectionHaptic; // selection: session switch, sidebar toggle
     NSMutableArray<UIButton *> *_keyButtons; // every key-row button, re-tinted on theme change
     UIButton *_panelButton; // top Sessions button, re-tinted on theme change
     UIButton *_addButton; // top + button, re-tinted on theme change
-    UIVisualEffectView *_toolbarGlass; // key-row glass, hidden under Reduce Transparency
     UILabel *_sidebarTitleLabel; // sidebar header title, first sidebar element for VoiceOver
     UIView *_sidebarDismissOverlay; // transparent strip over the peeking terminal, tap closes the sidebar
     UIView *_sidebarBackgroundView; // panel bg: solid black with a gradient mask fading its right edge into the blur
@@ -355,7 +359,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     BOOL _userHasTyped; // any key/typed input since boot, gates prompt-row repositioning
     CGSize _lastLayoutSize; // last laid-out size, for rotation detection
     BOOL _terminalAXUpdatePending; // coalesced VoiceOver value update scheduled
-    UIButton *_copyButton; // secondary-row Copy, kept so onCopyAll can show "Copied"
+    UIButton *_copyButton; // chain Copy, kept so onCopyAll can show "Copied"
     // Find in scrollback: the bar above the key row, the field and
     // count label in it, the history button whose menu lists
     // recent queries, and the search state Ghostty reports back.
@@ -493,18 +497,10 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
                                              selector:@selector(tx_hardwareKeyboardDidChange:)
                                                  name:GCKeyboardDidDisconnectNotification
                                                object:nil];
-    _keyHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [_keyHaptic prepare];
-    _bellHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [_bellHaptic prepare];
-    // Chrome haptics (top buttons, sidebar, Settings): created once and
-    // prepared after each use, so the tap lands with no delay.
-    _chromeLightHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [_chromeLightHaptic prepare];
-    _chromeMediumHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [_chromeMediumHaptic prepare];
-    _chromeSelectionHaptic = [[UISelectionFeedbackGenerator alloc] init];
-    [_chromeSelectionHaptic prepare];
+    // Haptics are centralised in TXHaptics (generators created
+    // and prepared there); warm the selection generator so the
+    // first key-chain slide tick is not late.
+    [TXHaptics prepareSelection];
 
     _engine = [KernEngine shared];
 
@@ -536,8 +532,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (![strongSelf tx_hapticsEnabled]) return;
-        [strongSelf->_bellHaptic impactOccurred];
-        [strongSelf->_bellHaptic prepare];
+        [TXHaptics impactMedium];
     };
     // Find in scrollback: Ghostty reports the search back here
     // (needle, match total, selected match, end) — see
@@ -594,6 +589,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"Don't Allow" style:UIAlertActionStyleCancel handler:^(__kindof UIAlertAction *action) {
             (void)action;
+            [TXHaptics warning];
             [output tx_denyClipboardRead:request];
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Allow" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
@@ -688,181 +684,103 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     _input.returnKeyType = UIReturnKeyDefault;
     [self.view addSubview:_input];
 
-    // The keyboard toolbar, NewTerm's model: the key rows riding
-    // above the software keyboard. A floating bar, 8 pt in from
-    // the screen edges, so it floats over the terminal instead of
-    // being a solid black bar attached to the bottom. The bar's
-    // background is the same Liquid Glass as the sidebar, so the
-    // terminal text shows through it (dimmed by the glass) and the
-    // bottom fade eases the text into it; the keys on it are the
-    // circular glass buttons. The Ghostty view is full-screen and
-    // the grid fills it to the bottom edge, so the text scrolls
-    // behind the bar — the scrollback goes behind the keys, and
-    // the prompt, on the grid's last row, sits behind the bar at
-    // rest, visible through the glass (dimmed). The viewport
-    // cannot hold it above the bar (clamped at the bottom, see
-    // TXGhosttyView.h); that would need a viewport bottom inset
-    // in Ghostty itself. It is a container, not an element:
-    // VoiceOver reads the key buttons inside it, not the bar.
+    // The keyboard toolbar: one horizontally scrolling chain of
+    // circular glass keys riding above the software keyboard.
+    // The bar itself is a transparent container with no glass
+    // background and no shadow — the Liquid Glass pill that used
+    // to sit behind the keys read as a raised, shadowed bar, so
+    // it is gone; each key carries its own glass
+    // (glassButtonConfiguration in keyButton:). The Ghostty view
+    // is full-screen and the grid ends above the bar
+    // (surfaceBottomInset, set from the toolbar's top in
+    // viewDidLayoutSubviews), so the prompt, on the grid's last
+    // row, stays readable above the keys. It is a container, not
+    // an element: VoiceOver reads the key buttons inside it, not
+    // the bar. Under Reduce Transparency the bar gets an opaque
+    // fill instead (see tx_applyAccessibilityDisplaySettings).
     UIView *toolbar = [[UIView alloc] init];
     _toolbar = toolbar;
     toolbar.backgroundColor = [UIColor clearColor];
     toolbar.translatesAutoresizingMaskIntoConstraints = NO;
     toolbar.layer.cornerRadius = 26;
     toolbar.clipsToBounds = YES;
+    toolbar.layer.shadowColor = [UIColor clearColor].CGColor;
+    toolbar.layer.shadowOpacity = 0;
+    toolbar.layer.shadowRadius = 0;
+    toolbar.layer.shadowOffset = CGSizeZero;
     toolbar.isAccessibilityElement = NO;
     [self.view addSubview:toolbar];
 
-    // The bar's background is Liquid Glass, so the terminal text
-    // shows through the key row instead of the bar reading as a
-    // solid dark strip: the grid fills the view to the bottom edge
-    // and the text scrolls behind the bar, dimmed by the glass and
-    // eased by the bottom fade. It takes no touches (the keys on
-    // top of it do), and it is pinned to the bar's edges, so it
-    // grows with the bar when the Fn or secondary row opens. The
-    // keys on it are plain tinted icons, not glass buttons of
-    // their own — one glass surface only (see keyButton:).
-    // Under Reduce Transparency this glass is hidden and the bar
-    // gets an opaque fill instead (see
-    // tx_applyAccessibilityDisplaySettings).
-    UIVisualEffectView *toolbarGlass = TXLiquidGlassEffectView();
-    _toolbarGlass = toolbarGlass;
-    toolbarGlass.userInteractionEnabled = NO;
-    [toolbar addSubview:toolbarGlass];
+    // The chain: every key in one horizontal stack inside a
+    // scroll view, swipe left/right to reach them all — no More
+    // button, no second row, no Fn row. The everyday keys come
+    // first and fit the screen without scrolling (see
+    // keyCircleDiameter); the rest follow in the chain.
+    // The chain separates sliding from moving (see
+    // tx_keyChainPan:): a slide across the visible keys ticks
+    // and highlights each key under the finger without moving
+    // the chain; pushing into an edge zone auto-scrolls it,
+    // and a flick coasts it. The scroll view's own pan is off
+    // so the two never fight; the chain pan below drives the
+    // offset. A plain tap still presses: the pan only begins
+    // once the finger moves, and beginning cancels the key's
+    // touch, so lifting after a slide never presses the key
+    // under the finger.
+    _keyScrollView = [[UIScrollView alloc] init];
+    _keyScrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    _keyScrollView.showsHorizontalScrollIndicator = NO;
+    _keyScrollView.showsVerticalScrollIndicator = NO;
+    _keyScrollView.panGestureRecognizer.enabled = NO;
+    [toolbar addSubview:_keyScrollView];
+    UIPanGestureRecognizer *chainPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(tx_keyChainPan:)];
+    chainPan.maximumNumberOfTouches = 1;
+    [_keyScrollView addGestureRecognizer:chainPan];
+    _keyChainStack = [[UIStackView alloc] init];
+    _keyChainStack.translatesAutoresizingMaskIntoConstraints = NO;
+    _keyChainStack.axis = UILayoutConstraintAxisHorizontal;
+    _keyChainStack.spacing = kTXKeyChainSpacing;
+    _keyChainStack.alignment = UIStackViewAlignmentCenter;
+    [_keyScrollView addSubview:_keyChainStack];
+    // Pin to the content layout guide, not the frame: the chain
+    // is wider than the screen, so pinning to the frame would
+    // force the stack to the scroll view's width and squeeze
+    // every key. Pinned to the content guide the stack sizes to
+    // its buttons and the chain scrolls horizontally.
     [NSLayoutConstraint activateConstraints:@[
-        [toolbarGlass.topAnchor constraintEqualToAnchor:toolbar.topAnchor],
-        [toolbarGlass.leadingAnchor constraintEqualToAnchor:toolbar.leadingAnchor],
-        [toolbarGlass.trailingAnchor constraintEqualToAnchor:toolbar.trailingAnchor],
-        [toolbarGlass.bottomAnchor constraintEqualToAnchor:toolbar.bottomAnchor],
+        [_keyChainStack.leadingAnchor constraintEqualToAnchor:_keyScrollView.contentLayoutGuide.leadingAnchor constant:2],
+        [_keyChainStack.trailingAnchor constraintEqualToAnchor:_keyScrollView.contentLayoutGuide.trailingAnchor constant:-2],
+        [_keyChainStack.topAnchor constraintEqualToAnchor:_keyScrollView.contentLayoutGuide.topAnchor],
+        [_keyChainStack.bottomAnchor constraintEqualToAnchor:_keyScrollView.contentLayoutGuide.bottomAnchor],
+        [_keyChainStack.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
     ]];
 
-    UIStackView *rows = [[UIStackView alloc] init];
-    rows.translatesAutoresizingMaskIntoConstraints = NO;
-    rows.axis = UILayoutConstraintAxisVertical;
-    rows.spacing = 6;
-    [toolbar addSubview:rows];
-
-    // Fn row (hidden until Fn is toggled): F1-F12, horizontally scrolling.
-    _fnRow = [[UIScrollView alloc] init];
-    _fnRow.translatesAutoresizingMaskIntoConstraints = NO;
-    _fnRow.showsHorizontalScrollIndicator = NO;
-    UIStackView *fnStack = [[UIStackView alloc] init];
-    fnStack.translatesAutoresizingMaskIntoConstraints = NO;
-    fnStack.axis = UILayoutConstraintAxisHorizontal;
-    fnStack.spacing = 4;
-    fnStack.distribution = UIStackViewDistributionEqualSpacing;
-    fnStack.alignment = UIStackViewAlignmentCenter;
-    [_fnRow addSubview:fnStack];
-    for (int i = 0; i < 12; i++) {
-        NSString *title = [NSString stringWithFormat:@"f%d", i + 1];
-        // Through Ghostty's key path with the latched modifiers,
-        // not legacy bytes: Ghostty's encoder adapts to
-        // application cursor keys and the kitty protocol, and a
-        // latched Ctrl/Alt actually applies instead of being
-        // released before the bytes are sent.
-        [self addGhosttyKey:fnStack title:title key:(ghostty_input_key_e)(GHOSTTY_KEY_F1 + i)];
-    }
-    // Pin to the content layout guide, not the frame: the twelve
-    // F-keys are wider than the screen (~452 pt), so pinning to the
-    // frame forced the stack to the scroll view's width and squeezed
-    // every key. Pinned to the content guide the stack sizes to its
-    // buttons and the row scrolls horizontally, which is what the
-    // scroll view is for.
-    [NSLayoutConstraint activateConstraints:@[
-        [fnStack.leadingAnchor constraintEqualToAnchor:_fnRow.contentLayoutGuide.leadingAnchor constant:6],
-        [fnStack.trailingAnchor constraintEqualToAnchor:_fnRow.contentLayoutGuide.trailingAnchor constant:-6],
-        [fnStack.topAnchor constraintEqualToAnchor:_fnRow.contentLayoutGuide.topAnchor],
-        [fnStack.bottomAnchor constraintEqualToAnchor:_fnRow.contentLayoutGuide.bottomAnchor],
-        [fnStack.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
-    ]];
-    _fnRow.hidden = YES;
-    [rows addArrangedSubview:_fnRow];
-
-    // Secondary row (hidden until More is toggled): Home End PgUp
-    // PgDn Del Copy Paste Find Fn Up Down — eleven keys. Paste and the
-    // Up/Down arrows moved here from the primary row so the primary
-    // row is back to 11 keys at 33 pt (see keyCircleDiameter):
-    // Paste and Up/Down are used less often than Left/Right, and
-    // every key stays reachable, one tap away on More.
-    _secondaryRow = [[UIStackView alloc] init];
-    _secondaryRow.translatesAutoresizingMaskIntoConstraints = NO;
-    _secondaryRow.axis = UILayoutConstraintAxisHorizontal;
-    _secondaryRow.spacing = 4;
-    _secondaryRow.distribution = UIStackViewDistributionEqualSpacing;
-    _secondaryRow.alignment = UIStackViewAlignmentCenter;
-    // Through Ghostty's key path, not hard-coded legacy bytes:
-    // Ghostty's encoder adapts to application cursor keys
-    // (DECCKM) and the kitty protocol, which ESC[H / ESC[F /
-    // ESC O P…S sent as text never do.
-    [self addGhosttyKey:_secondaryRow title:@"home" key:GHOSTTY_KEY_HOME];
-    [self addGhosttyKey:_secondaryRow title:@"end" key:GHOSTTY_KEY_END];
-    [self addGhosttyKey:_secondaryRow title:@"pgup" key:GHOSTTY_KEY_PAGE_UP];
-    [self addGhosttyKey:_secondaryRow title:@"pgdn" key:GHOSTTY_KEY_PAGE_DOWN];
-    [self addGhosttyKey:_secondaryRow title:@"del" key:GHOSTTY_KEY_DELETE];
-    // Copy: the visible screen to the clipboard, so copying does not
-    // depend only on a long-press menu. (The old whole-transcript
-    // copy needs the scrollback, which Ghostty does not expose yet;
-    // see onCopyAll.)
-    _copyButton = [self keyButton:@"copy"];
-    // Not "Sends this key to the terminal": Copy sends nothing, it
-    // copies the visible screen to the clipboard.
-    _copyButton.accessibilityHint = @"Copies the visible screen.";
-    [_copyButton addTarget:self action:@selector(onCopyAll) forControlEvents:UIControlEventTouchUpInside];
-    [_secondaryRow addArrangedSubview:_copyButton];
-    // Paste: the clipboard icon (the icon itself is picked in
-    // keyButton). Same action, same chunked paste, same haptics
-    // as before — it just lives on the secondary row now.
-    UIButton *pasteButton = [self keyButton:@"paste"];
-    pasteButton.accessibilityHint = @"Pastes the clipboard into the terminal.";
-    [pasteButton addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
-    [_secondaryRow addArrangedSubview:pasteButton];
-    // Find: opens the find bar (Cmd+F on a hardware keyboard).
-    // The touch entry point for find in scrollback, next to
-    // Copy/Paste — the keys it sits with, not a new row.
-    UIButton *findButton = [self keyButton:@"find"];
-    findButton.accessibilityHint = @"Opens find in scrollback.";
-    [findButton addTarget:self action:@selector(onFind) forControlEvents:UIControlEventTouchUpInside];
-    [_secondaryRow addArrangedSubview:findButton];
-    _fnButton = [self keyButton:@"fn"];
-    [_fnButton addTarget:self action:@selector(onFn) forControlEvents:UIControlEventTouchUpInside];
-    _fnButton.accessibilityHint = @"Shows or hides the function key row.";
-    [_secondaryRow addArrangedSubview:_fnButton];
-    // Up/Down live here with the other navigation keys; Left/Right
-    // stay on the primary row, next to the keys they are used with.
-    [self addArrowKey:_secondaryRow title:@"↑" tag:1];
-    [self addArrowKey:_secondaryRow title:@"↓" tag:2];
-    _secondaryRow.hidden = YES;
-    [rows addArrangedSubview:_secondaryRow];
-
-    // Primary row: Ctrl Alt Shift Esc Tab More Backspace Return
-    // Left Right hide-keyboard — eleven keys at 33 pt (see
-    // keyCircleDiameter). Paste moved to the secondary row and
-    // Up/Down with it, so the row is back above the 28 pt iOS
-    // minimum without dropping Backspace or Return.
-    UIStackView *primary = [[UIStackView alloc] init];
-    primary.translatesAutoresizingMaskIntoConstraints = NO;
-    primary.axis = UILayoutConstraintAxisHorizontal;
-    primary.spacing = 4;
-    primary.distribution = UIStackViewDistributionEqualSpacing;
-    primary.alignment = UIStackViewAlignmentCenter;
+    // Chain order: Ctrl Alt Shift Esc Tab Up Down Left Right
+    // Backspace Return Paste Copy — the everyday keys, visible
+    // without scrolling — then Home End PgUp PgDn Del Find,
+    // F1-F12, and hide-keyboard last.
     _ctrlButton = [self keyButton:@"ctrl"];
     [_ctrlButton addTarget:self action:@selector(onCtrl) forControlEvents:UIControlEventTouchUpInside];
     _ctrlButton.accessibilityHint = @"Toggles the Control modifier for the next key.";
-    [primary addArrangedSubview:_ctrlButton];
+    [_keyChainStack addArrangedSubview:_ctrlButton];
     _altButton = [self keyButton:@"alt"];
     [_altButton addTarget:self action:@selector(onAlt) forControlEvents:UIControlEventTouchUpInside];
     _altButton.accessibilityHint = @"Toggles the Alt modifier for the next key. Alt plus a key sends Escape followed by that key.";
-    [primary addArrangedSubview:_altButton];
+    [_keyChainStack addArrangedSubview:_altButton];
     _shiftButton = [self keyButton:@"shift"];
     [_shiftButton addTarget:self action:@selector(onShift) forControlEvents:UIControlEventTouchUpInside];
     _shiftButton.accessibilityHint = @"Toggles the Shift modifier for the next key.";
-    [primary addArrangedSubview:_shiftButton];
-    [self addGhosttyKey:primary title:@"esc" key:GHOSTTY_KEY_ESCAPE];
-    [self addGhosttyKey:primary title:@"tab" key:GHOSTTY_KEY_TAB];
-    _moreButton = [self keyButton:@"more"];
-    [_moreButton addTarget:self action:@selector(onMore) forControlEvents:UIControlEventTouchUpInside];
-    _moreButton.accessibilityHint = @"Shows or hides the second key row.";
-    [primary addArrangedSubview:_moreButton];
+    [_keyChainStack addArrangedSubview:_shiftButton];
+    [self addGhosttyKey:_keyChainStack title:@"esc" key:GHOSTTY_KEY_ESCAPE];
+    [self addGhosttyKey:_keyChainStack title:@"tab" key:GHOSTTY_KEY_TAB];
+    // Arrows: four separate circular buttons, each with its own
+    // touch target and hold-to-repeat. The tag is the direction
+    // (0 left, 1 up, 2 down, 3 right), not the position, so the
+    // order here is visual only: Up Down Left Right together.
+    [self addArrowKey:_keyChainStack title:@"↑" tag:1];
+    [self addArrowKey:_keyChainStack title:@"↓" tag:2];
+    [self addArrowKey:_keyChainStack title:@"←" tag:0];
+    [self addArrowKey:_keyChainStack title:@"→" tag:3];
     // Backspace and Return on the key row itself: the software
     // keyboard's keys are hidden behind the toolbar while typing,
     // and the row had neither.
@@ -872,24 +790,56 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         [[UIDevice currentDevice] playInputClick];
-        [strongSelf keyHaptic];
+        [TXHaptics impactMedium];
         [strongSelf sendBackspace];
     }] forControlEvents:UIControlEventTouchUpInside];
-    [primary addArrangedSubview:backspaceButton];
-    [self addGhosttyKey:primary title:@"⏎" key:GHOSTTY_KEY_ENTER];
-    // Arrows: two separate circular buttons, left and right, each
-    // with its own touch target and hold-to-repeat. Up/Down live
-    // on the secondary row (see above).
-    // All four repeat while held. The tag is the direction (0 left,
-    // 1 up, 2 down, 3 right), not the position, so the order here
-    // is visual only: left/right next to each other.
-    [self addArrowKey:primary title:@"←" tag:0];
-    [self addArrowKey:primary title:@"→" tag:3];
+    [_keyChainStack addArrangedSubview:backspaceButton];
+    [self addGhosttyKey:_keyChainStack title:@"⏎" key:GHOSTTY_KEY_ENTER];
+    // Paste: the clipboard icon (the icon itself is picked in
+    // keyButton). Same action, same chunked paste, same haptics
+    // as before — back on the main row, no More tap to reach it.
+    UIButton *pasteButton = [self keyButton:@"paste"];
+    pasteButton.accessibilityHint = @"Pastes the clipboard into the terminal.";
+    [pasteButton addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
+    [_keyChainStack addArrangedSubview:pasteButton];
+    // Copy: the visible screen to the clipboard, so copying does not
+    // depend only on a long-press menu. (The old whole-transcript
+    // copy needs the scrollback, which Ghostty does not expose yet;
+    // see onCopyAll.)
+    _copyButton = [self keyButton:@"copy"];
+    // Not "Sends this key to the terminal": Copy sends nothing, it
+    // copies the visible screen to the clipboard.
+    _copyButton.accessibilityHint = @"Copies the visible screen.";
+    [_copyButton addTarget:self action:@selector(onCopyAll) forControlEvents:UIControlEventTouchUpInside];
+    [_keyChainStack addArrangedSubview:_copyButton];
+    // Home End PgUp PgDn Del, through Ghostty's key path, not
+    // hard-coded legacy bytes: Ghostty's encoder adapts to
+    // application cursor keys (DECCKM) and the kitty protocol,
+    // which ESC[H / ESC[F / ESC O P…S sent as text never do.
+    [self addGhosttyKey:_keyChainStack title:@"home" key:GHOSTTY_KEY_HOME];
+    [self addGhosttyKey:_keyChainStack title:@"end" key:GHOSTTY_KEY_END];
+    [self addGhosttyKey:_keyChainStack title:@"pgup" key:GHOSTTY_KEY_PAGE_UP];
+    [self addGhosttyKey:_keyChainStack title:@"pgdn" key:GHOSTTY_KEY_PAGE_DOWN];
+    [self addGhosttyKey:_keyChainStack title:@"del" key:GHOSTTY_KEY_DELETE];
+    // Find: opens the find bar (Cmd+F on a hardware keyboard).
+    // The touch entry point for find in scrollback.
+    UIButton *findButton = [self keyButton:@"find"];
+    findButton.accessibilityHint = @"Opens find in scrollback.";
+    [findButton addTarget:self action:@selector(onFind) forControlEvents:UIControlEventTouchUpInside];
+    [_keyChainStack addArrangedSubview:findButton];
+    // F1-F12 at the end of the chain, through Ghostty's key path
+    // with the latched modifiers, not legacy bytes: Ghostty's
+    // encoder adapts to application cursor keys and the kitty
+    // protocol, and a latched Ctrl/Alt actually applies instead
+    // of being released before the bytes are sent.
+    for (int i = 0; i < 12; i++) {
+        NSString *title = [NSString stringWithFormat:@"f%d", i + 1];
+        [self addGhosttyKey:_keyChainStack title:title key:(ghostty_input_key_e)(GHOSTTY_KEY_F1 + i)];
+    }
     UIButton *kbd = [self keyButton:@"⌨"];
     kbd.accessibilityHint = @"Hides the keyboard. Tap the terminal to show it again.";
     [kbd addTarget:self action:@selector(onKeyboard) forControlEvents:UIControlEventTouchUpInside];
-    [primary addArrangedSubview:kbd];
-    [rows addArrangedSubview:primary];
+    [_keyChainStack addArrangedSubview:kbd];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -932,17 +882,15 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
         [toolbar.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [toolbar.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:8],
         [toolbar.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-8],
-        [rows.leadingAnchor constraintEqualToAnchor:toolbar.leadingAnchor constant:4],
-        [rows.trailingAnchor constraintEqualToAnchor:toolbar.trailingAnchor constant:-4],
-        [rows.topAnchor constraintEqualToAnchor:toolbar.topAnchor constant:8],
-        [rows.bottomAnchor constraintEqualToAnchor:toolbar.bottomAnchor constant:-4],
-        [_fnRow.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
-        [_secondaryRow.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
-        [primary.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
+        [_keyScrollView.leadingAnchor constraintEqualToAnchor:toolbar.leadingAnchor constant:4],
+        [_keyScrollView.trailingAnchor constraintEqualToAnchor:toolbar.trailingAnchor constant:-4],
+        [_keyScrollView.topAnchor constraintEqualToAnchor:toolbar.topAnchor constant:8],
+        [_keyScrollView.bottomAnchor constraintEqualToAnchor:toolbar.bottomAnchor constant:-4],
+        [_keyScrollView.heightAnchor constraintEqualToConstant:TXConfigKeyRowHeightPt],
     ]];
     // Landscape width cap: full width in portrait, at most 470 pt
-    // wide in landscape, centred — so the 33 pt keys sit as a group
-    // instead of stretching across ~916 pt with ~54 pt gaps.
+    // wide in landscape, centred — so the chain sits as a group
+    // instead of stretching across ~916 pt; it scrolls the same.
     NSLayoutConstraint *toolbarWidth = [toolbar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor constant:-16];
     toolbarWidth.priority = UILayoutPriorityDefaultHigh;
     toolbarWidth.active = YES;
@@ -1854,6 +1802,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     [self releaseShift];
     [self tx_cancelPaste];
     [self tx_stopSelectionAutoscroll];
+    // Chain motion stops with the screen: no edge scroll or
+    // momentum runs unseen, and no key stays highlighted.
+    _keyChainAutoScrollRate = 0;
+    _keyChainVelocity = 0;
+    [self tx_keyChainStopTimer];
+    [self tx_keyChainClearHighlight];
     // A pending link auto-capture scan must not pop a sheet
     // over whatever screen replaces this one.
     _linkScanGeneration++;
@@ -1874,11 +1828,9 @@ static NSString *TXKeyAccessibilityLabel(NSString *title) {
     if ([title isEqualToString:@"⏎"]) return @"Return";
     if ([title isEqualToString:@"esc"]) return @"Escape";
     if ([title isEqualToString:@"tab"]) return @"Tab";
-    if ([title isEqualToString:@"more"]) return @"More keys";
     if ([title isEqualToString:@"paste"]) return @"Paste";
     if ([title isEqualToString:@"copy"]) return @"Copy all";
     if ([title isEqualToString:@"find"]) return @"Find";
-    if ([title isEqualToString:@"fn"]) return @"Function keys";
     if ([title isEqualToString:@"home"]) return @"Home";
     if ([title isEqualToString:@"end"]) return @"End";
     if ([title isEqualToString:@"pgup"]) return @"Page up";
@@ -1891,14 +1843,11 @@ static NSString *TXKeyAccessibilityLabel(NSString *title) {
 // What a key shows: an SF Symbol or bundled image where one
 // exists, otherwise the standard Mac keyboard glyph. The title
 // is the key's identity (actions and VoiceOver use it); the
-// display is what the user sees. Only fn and F1-F12 have no
+// display is what the user sees. Only F1-F12 have no
 // icon — they keep their short label.
 static UIImage *TXKeyIconForTitle(NSString *title) {
     UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration
         configurationWithPointSize:18 weight:UIImageSymbolWeightMedium];
-    if ([title isEqualToString:@"more"]) {
-        return [UIImage systemImageNamed:@"ellipsis" withConfiguration:sym];
-    }
     if ([title isEqualToString:@"copy"]) {
         return [UIImage systemImageNamed:@"doc.on.doc" withConfiguration:sym];
     }
@@ -1929,21 +1878,23 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if ([title isEqualToString:@"pgup"]) return @"⇞";
     if ([title isEqualToString:@"pgdn"]) return @"⇟";
     if ([title isEqualToString:@"del"]) return @"⌦";
-    return title; // arrows, hide-keyboard glyph, "fn", "f1".."f12" show as-is
+    return title; // arrows, hide-keyboard glyph, "f1".."f12" show as-is
 }
 
 // The key circle diameter: the largest uniform circle that fits
-// the widest row — 11 keys on the primary row (the secondary has
-// 11 too, the Fn row scrolls). The toolbar is 8 pt in from each screen
-// edge, the rows have 4 pt insets, the gaps are 4 pt:
-// (portrait width - 16 - 8 - 40) / 11. On a 430 pt screen that is
-// 33 pt, back above the 28 pt iOS minimum. Computed from the
-// screen, so it adapts to narrower phones — and floored at 28 pt:
-// keys are never smaller than the minimum, under any circumstance.
+// the chain's 13 everyday keys (Ctrl through Copy) on screen
+// without scrolling. The toolbar is 8 pt in from each screen
+// edge, the chain has 4 pt insets, the gaps are
+// kTXKeyChainSpacing (2 pt): (portrait width - 16 - 8 - 24) / 13.
+// On a 430 pt screen that is 29 pt, above the 28 pt iOS minimum.
+// Computed from the screen, so it adapts to narrower phones —
+// and floored at 28 pt: keys are never smaller than the minimum,
+// under any circumstance (on a narrow phone the last everyday
+// keys peek instead, one short swipe away).
 - (CGFloat)keyCircleDiameter {
     CGFloat portraitWidth = MIN(UIScreen.mainScreen.bounds.size.width,
                                 UIScreen.mainScreen.bounds.size.height);
-    return MAX(28, floor((portraitWidth - 16 - 8 - 40) / 11.0));
+    return MAX(28, floor((portraitWidth - 16 - 8 - 24) / 13.0));
 }
 
 - (UIButton *)keyButton:(NSString *)title {
@@ -1953,13 +1904,13 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // circle, the same diameter for every key, with an icon or a
     // single glyph inside — never a word. Text labels have
     // different widths, which is why the keys came out different
-    // sizes and "more" wrapped, then truncated. The system draws
+    // sizes and wrapped, then truncated. The system draws
     // the icon over its own glass and gives the press response,
     // so a key never renders as an empty circle. The rounded glass
     // keys are the look the user asked for back (the bug-hunt pass
-    // made them plain glyphs on the toolbar's glass and he called
-    // that out), so the glass stays even though the toolbar behind
-    // them is glass too. The foreground stays theme-aware (black
+    // made them plain glyphs and he called that out), so each key
+    // carries its own glass; the bar behind them is transparent
+    // and shadowless. The foreground stays theme-aware (black
     // glyphs on a Light theme, white on dark — see
     // tx_chromeForegroundColor), so the keys read on every theme.
     // The Ctrl/Alt latch still reads: setToggle tints the glass
@@ -1978,7 +1929,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     // Single glyphs at 18 pt like the keyboard's own symbols;
-    // short labels ("fn", "f1".."f12") at 16 pt so they fit the
+    // short labels ("f1".."f12") at 16 pt so they fit the
     // circle. The title is rendered by the configuration, not
     // titleLabel, so the font is set here through the transformer.
     CGFloat fontSize = (glyph.length == 1) ? 18 : 16;
@@ -2003,14 +1954,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     return b;
 }
 
-// A light tap for a key press. The generator is prepared again
-// after each impact, so the next press is ready. Gated on the
-// TXHapticsEnabled setting (default YES): when off, no haptic
-// fires from any of the five generators.
+// A light tap for a key press, through TXHaptics (gated on
+// the TXHapticsEnabled setting, default YES).
 - (void)keyHaptic {
-    if (![self tx_hapticsEnabled]) return;
-    [_keyHaptic impactOccurred];
-    [_keyHaptic prepare];
+    [TXHaptics impactLight];
 }
 
 // The latched modifiers as a Ghostty modifier mask, for the key
@@ -2068,6 +2015,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self releaseShift];
     [self tx_cancelPaste];
     [self tx_stopSelectionAutoscroll];
+    _keyChainAutoScrollRate = 0;
+    _keyChainVelocity = 0;
+    [self tx_keyChainStopTimer];
+    [self tx_keyChainClearHighlight];
     _linkScanGeneration++;
 }
 
@@ -2122,7 +2073,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
     if (feedback) {
         [[UIDevice currentDevice] playInputClick];
-        [self keyHaptic];
+        // Enter reads firmer than the other keys.
+        if (key == GHOSTTY_KEY_ENTER) [TXHaptics impactMedium];
+        else [self keyHaptic];
     }
     [_output sendKey:key mods:mods];
     [self releaseAlt];
@@ -2175,9 +2128,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // An arrow key: a circular keyButton like every other key, with
 // its own touch target and hold-to-repeat. The single glyph is
-// 18 pt (set in keyButton). They sit directly in the primary row
-// now — the nested stack that used to squeeze them into the
-// leftover width is gone.
+// 18 pt (set in keyButton). All four sit in the chain together.
 - (void)addArrowKey:(UIStackView *)row title:(NSString *)title tag:(NSInteger)tag {
     UIButton *b = [self keyButton:title];
     b.tag = tag;
@@ -2224,6 +2175,201 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [_repeatTimer invalidate];
     _repeatTimer = nil;
     _repeatButton = nil;
+}
+
+// The key chain separates sliding from moving, the iOS
+// keyboard-slide feel with a way to travel:
+//
+// - Slide: finger down, moving across the visible keys. The
+//   chain does not move; the key under the finger highlights
+//   (pressed state + a slight scale) and one selection tick
+//   fires each time the finger crosses into a new key, so the
+//   keys are felt in place.
+// - Move: pushing into the bar's edge zone (the outer 36 pt
+//   on each side) auto-scrolls the chain that way at a rate
+//   proportional to how deep in the zone the finger is,
+//   ticking per key as they pass under the finger. A flick
+//   coasts the chain with momentum on lift, ticking per key
+//   until it settles.
+//
+// A plain tap still presses its key: the pan only begins once
+// the finger moves, and beginning cancels the key's touch
+// (cancelsTouchesInView), so lifting after a slide never
+// presses the key under the finger. The tick is TXHaptics'
+// selection tick, gated like every other haptic; the
+// key-press haptics are unchanged. The scroll view's own pan
+// is disabled — this pan drives the offset — so the two
+// never fight, and the terminal's gestures are untouched
+// (the chain sits above the keyboard, outside the surface).
+static const CGFloat kTXKeyChainEdgeZonePt = 36;
+
+- (CGFloat)tx_keyChainMaxOffset {
+    return MAX(0, _keyScrollView.contentSize.width - _keyScrollView.bounds.size.width);
+}
+
+- (void)tx_keyChainSetOffset:(CGFloat)offset {
+    CGFloat clamped = MAX(0, MIN(offset, [self tx_keyChainMaxOffset]));
+    if (fabs(clamped - _keyScrollView.contentOffset.x) < 0.01) return;
+    _keyScrollView.contentOffset = CGPointMake(clamped, 0);
+}
+
+// The key under a finger x in the chain, at a given offset:
+// the content x at that point over the key pitch (diameter +
+// spacing; 2 pt is the stack's leading pad inside the content).
+- (NSInteger)tx_keyChainIndexForTouchX:(CGFloat)touchX offset:(CGFloat)offset {
+    CGFloat pitch = [self keyCircleDiameter] + kTXKeyChainSpacing;
+    if (pitch <= 0) return 0;
+    NSInteger last = (NSInteger)_keyChainStack.arrangedSubviews.count - 1;
+    NSInteger index = (NSInteger)floor((offset + touchX - 2) / pitch);
+    return MAX(0, MIN(index, MAX(0, last)));
+}
+
+- (void)tx_keyChainTickIfIndexChanged:(NSInteger)index {
+    if (index == _keyChainTickIndex) return;
+    _keyChainTickIndex = index;
+    [TXHaptics selection];
+}
+
+- (void)tx_keyChainHighlightIndex:(NSInteger)index {
+    UIButton *button = nil;
+    if (index >= 0 && index < (NSInteger)_keyChainStack.arrangedSubviews.count) {
+        UIView *view = _keyChainStack.arrangedSubviews[index];
+        if ([view isKindOfClass:[UIButton class]]) button = (UIButton *)view;
+    }
+    if (button == _keyChainHighlightedButton) return;
+    _keyChainHighlightedButton.highlighted = NO;
+    _keyChainHighlightedButton.transform = CGAffineTransformIdentity;
+    _keyChainHighlightedButton = button;
+    if (button) {
+        button.highlighted = YES;
+        button.transform = CGAffineTransformMakeScale(1.12, 1.12);
+    }
+}
+
+- (void)tx_keyChainClearHighlight {
+    _keyChainHighlightedButton.highlighted = NO;
+    _keyChainHighlightedButton.transform = CGAffineTransformIdentity;
+    _keyChainHighlightedButton = nil;
+}
+
+- (void)tx_keyChainStartTimer {
+    if (_keyChainTimer) return;
+    _keyChainLastFrameAt = CFAbsoluteTimeGetCurrent();
+    __weak typeof(self) weakSelf = self;
+    _keyChainTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        [strongSelf tx_keyChainFrame];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_keyChainTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)tx_keyChainStopTimer {
+    [_keyChainTimer invalidate];
+    _keyChainTimer = nil;
+}
+
+// One frame of chain motion: edge auto-scroll while the finger
+// holds an edge zone, else flick momentum decaying to rest.
+// Both tick per key as keys pass the finger's last x.
+- (void)tx_keyChainFrame {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    CGFloat dt = (CGFloat)(now - _keyChainLastFrameAt);
+    _keyChainLastFrameAt = now;
+    if (dt <= 0 || dt > 0.1) dt = 1.0 / 60.0;
+    CGFloat offset = _keyScrollView.contentOffset.x;
+    if (_keyChainAutoScrollRate != 0) {
+        [self tx_keyChainSetOffset:offset + _keyChainAutoScrollRate * dt];
+        NSInteger index = [self tx_keyChainIndexForTouchX:_keyChainLastTouchX
+                                                    offset:_keyScrollView.contentOffset.x];
+        [self tx_keyChainHighlightIndex:index];
+        [self tx_keyChainTickIfIndexChanged:index];
+        return;
+    }
+    if (_keyChainVelocity != 0) {
+        _keyChainVelocity *= (CGFloat)exp(-2.2 * dt);
+        CGFloat maxOffset = [self tx_keyChainMaxOffset];
+        CGFloat next = offset + _keyChainVelocity * dt;
+        if (next <= 0 || next >= maxOffset) _keyChainVelocity = 0;
+        [self tx_keyChainSetOffset:next];
+        NSInteger index = [self tx_keyChainIndexForTouchX:_keyChainLastTouchX
+                                                    offset:_keyScrollView.contentOffset.x];
+        [self tx_keyChainTickIfIndexChanged:index];
+        if (fabs(_keyChainVelocity) < 15) _keyChainVelocity = 0;
+        if (_keyChainVelocity == 0) [self tx_keyChainStopTimer];
+        return;
+    }
+    [self tx_keyChainStopTimer];
+}
+
+- (void)tx_keyChainPan:(UIPanGestureRecognizer *)pan {
+    CGPoint point = [pan locationInView:_keyScrollView];
+    CGFloat offset = _keyScrollView.contentOffset.x;
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            // A new touch stops any coast; the slide starts
+            // from the key under the finger, ticking only when
+            // the finger crosses into another key.
+            _keyChainVelocity = 0;
+            _keyChainAutoScrollRate = 0;
+            [self tx_keyChainStopTimer];
+            _keyChainLastTouchX = point.x;
+            _keyChainTickIndex = [self tx_keyChainIndexForTouchX:point.x offset:offset];
+            [self tx_keyChainHighlightIndex:_keyChainTickIndex];
+            [TXHaptics prepareSelection];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            _keyChainLastTouchX = point.x;
+            CGFloat width = _keyScrollView.bounds.size.width;
+            if (point.x < kTXKeyChainEdgeZonePt) {
+                CGFloat depth = MIN(1, MAX(0, (kTXKeyChainEdgeZonePt - point.x) / kTXKeyChainEdgeZonePt));
+                _keyChainAutoScrollRate = -(50 + 250 * depth);
+                [self tx_keyChainStartTimer];
+            } else if (point.x > width - kTXKeyChainEdgeZonePt) {
+                CGFloat depth = MIN(1, MAX(0, (point.x - (width - kTXKeyChainEdgeZonePt)) / kTXKeyChainEdgeZonePt));
+                _keyChainAutoScrollRate = 50 + 250 * depth;
+                [self tx_keyChainStartTimer];
+            } else {
+                _keyChainAutoScrollRate = 0;
+                [self tx_keyChainStopTimer];
+            }
+            NSInteger index = [self tx_keyChainIndexForTouchX:point.x offset:offset];
+            [self tx_keyChainHighlightIndex:index];
+            [self tx_keyChainTickIfIndexChanged:index];
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            _keyChainAutoScrollRate = 0;
+            [self tx_keyChainClearHighlight];
+            _keyChainLastTouchX = point.x;
+            // A flick coasts: finger velocity becomes chain
+            // velocity (finger left = chain moves right, offset
+            // grows). A slow lift just stops — and never
+            // presses: the pan already cancelled the key touch.
+            CGFloat velocity = -[pan velocityInView:_keyScrollView].x;
+            if (fabs(velocity) > 250) {
+                _keyChainVelocity = velocity;
+                [self tx_keyChainStartTimer];
+            } else {
+                _keyChainVelocity = 0;
+                [self tx_keyChainStopTimer];
+                _keyChainTickIndex = [self tx_keyChainIndexForTouchX:point.x offset:offset];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            _keyChainAutoScrollRate = 0;
+            _keyChainVelocity = 0;
+            [self tx_keyChainStopTimer];
+            [self tx_keyChainClearHighlight];
+            _keyChainTickIndex = [self tx_keyChainIndexForTouchX:point.x offset:offset];
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 - (void)setToggle:(UIButton *)button on:(BOOL)on locked:(BOOL)locked {
@@ -2300,32 +2446,25 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // A sidebar nav row: a big gray icon and a big white label, the
 // Grok Automations/Projects rows' shape. The whole row is the
 // button, so the tap target is the full width.
-// Haptics for the chrome only (top buttons, sidebar, Settings): one
-// short tap per interaction, never a buzz. Typing and the key row
-// are untouched. Light for plain button taps, selection for a state
-// change (session switch, sidebar open/close), medium for creating
-// or closing a session. Each action fires exactly one of these;
+// Chrome haptics (top buttons, sidebar): one short tap per
+// interaction, never a buzz, all through TXHaptics. Light for
+// plain button taps and the sidebar settle, selection for a
+// state change (session switch), medium for creating or
+// closing a session. Each action fires exactly one of these;
 // the more specific one wins, so a tap never double-fires.
 - (void)chromeLightHaptic {
-    if (![self tx_hapticsEnabled]) return;
-    [_chromeLightHaptic impactOccurred];
-    [_chromeLightHaptic prepare];
+    [TXHaptics impactLight];
 }
 
 - (void)chromeMediumHaptic {
-    if (![self tx_hapticsEnabled]) return;
-    [_chromeMediumHaptic impactOccurred];
-    [_chromeMediumHaptic prepare];
+    [TXHaptics impactMedium];
 }
 
 - (void)chromeSelectionHaptic {
-    if (![self tx_hapticsEnabled]) return;
-    [_chromeSelectionHaptic selectionChanged];
-    [_chromeSelectionHaptic prepare];
+    [TXHaptics selection];
 }
 
 - (void)onToggleSidebar {
-    [self chromeSelectionHaptic];
     [self setSidebarVisible:!_sidebarVisible animated:YES];
 }
 
@@ -2440,6 +2579,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     };
     void (^completion)(BOOL) = ^(BOOL finished) {
         (void)finished;
+        // The slide settling lands with a light impact, open
+        // or close. Non-animated changes (presenting Settings
+        // and the like) stay silent.
+        if (animated) [TXHaptics impactLight];
         if (visible) {
             // The pre-animation log (in the open branch) is taken
             // while the panel is still off-screen; log again once
@@ -2477,7 +2620,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 
 // The >> close button in the header: closes the sidebar.
 - (void)onSidebarCollapse {
-    [self chromeSelectionHaptic];
     [self setSidebarVisible:NO animated:YES];
 }
 
@@ -2485,7 +2627,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // off the bottom bar (see gestureRecognizer:shouldReceiveTouch:).
 - (void)onSidebarSwipeLeft:(UISwipeGestureRecognizer *)swipe {
     (void)swipe;
-    [self chromeSelectionHaptic];
     [self setSidebarVisible:NO animated:YES];
 }
 
@@ -2530,11 +2671,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // Open as soon as the edge swipe is recognised (Began), not
     // when the finger lifts: the sidebar starts opening under the
     // swipe instead of waiting for it to end. Already open:
-    // setSidebarVisible: would early-return, but the haptic must
-    // not fire for a no-op.
+    // setSidebarVisible: would early-return, so nothing fires.
     if (pan.state == UIGestureRecognizerStateBegan) {
         if (_sidebarVisible) return;
-        [self chromeSelectionHaptic];
         [self setSidebarVisible:YES animated:YES];
     }
 }
@@ -2799,6 +2938,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         (void)action;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        [TXHaptics warning];
         [strongSelf setSidebarVisible:NO animated:NO];
         [strongSelf->_engine stopGuest];
     }]];
@@ -2962,17 +3102,16 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 }
 
 // Reduce Transparency / Increase Contrast treatment for the
-// chrome. Under Reduce Transparency the toolbar glass is hidden
-// for an opaque fill (theme background), the keys get an opaque
-// fill, and the top buttons get an opaque circular backing —
-// translucent glass stays translucent otherwise. Under Increase
-// Contrast the toolbar and the keys gain a 1 pt border.
+// chrome. Under Reduce Transparency the toolbar (transparent
+// otherwise) gets an opaque fill (theme background), the keys
+// get an opaque fill, and the top buttons get an opaque circular
+// backing — translucent glass stays translucent otherwise. Under
+// Increase Contrast the toolbar and the keys gain a 1 pt border.
 - (void)tx_applyAccessibilityDisplaySettings {
     BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
     BOOL increaseContrast = UIAccessibilityDarkerSystemColorsEnabled();
     UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
     UIColor *fg = [self tx_chromeForegroundColor];
-    if (_toolbarGlass) _toolbarGlass.hidden = reduceTransparency;
     if (_toolbar) {
         _toolbar.backgroundColor = reduceTransparency ? bg : [UIColor clearColor];
         _toolbar.layer.borderWidth = increaseContrast ? 1 : 0;
@@ -3046,12 +3185,11 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     });
 }
 
-// The haptics gate: the TXHapticsEnabled setting (default YES,
-// registered in viewDidLoad). Every haptic call site goes through
-// keyHaptic / the chrome haptics / the bell block, and each checks
-// this — when off, no haptic fires.
+// The haptics gate: TXHaptics checks the TXHapticsEnabled
+// setting (default YES) at every entry point — when off, no
+// haptic fires anywhere in the app.
 - (BOOL)tx_hapticsEnabled {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"TXHapticsEnabled"];
+    return [TXHaptics enabled];
 }
 
 // After a rotation the grid reflows and the prompt is no longer
@@ -3153,27 +3291,6 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     [self setToggle:_altButton on:NO locked:NO];
 }
 
-- (void)onMore {
-    // Opening a row grows the toolbar upward over grid rows that
-    // were visible, so the prompt can end up behind the glass.
-    // There is no scroll compensation: TXGhosttyView exposes no
-    // scroll API, and the viewport cannot hold the prompt above
-    // the toolbar (see TXGhosttyView.h) — accepted as designed.
-    _secondaryRow.hidden = !_secondaryRow.hidden;
-    [self setToggle:_moreButton on:!_secondaryRow.hidden locked:NO];
-    [self keyHaptic];
-    if (_secondaryRow.hidden && !_fnRow.hidden) {
-        _fnRow.hidden = YES;
-        [self setToggle:_fnButton on:NO locked:NO];
-    }
-}
-
-- (void)onFn {
-    _fnRow.hidden = !_fnRow.hidden;
-    [self setToggle:_fnButton on:!_fnRow.hidden locked:NO];
-    [self keyHaptic];
-}
-
 // Paste: the clipboard text goes to the guest exactly as if typed,
 // newlines included. An empty clipboard is a no-op (nil.length is 0).
 // Ghostty's paste wraps the text in bracketed paste when the
@@ -3255,7 +3372,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     }
     [UIPasteboard generalPasteboard].string = transcript;
     [[UIDevice currentDevice] playInputClick];
-    [self keyHaptic];
+    [TXHaptics success];
     // Brief confirmation, the Log screen's pattern (TXLogViewController
     // copyTapped): the button reads "Copied" for 1.5 s, then goes
     // back to its icon. The title is swapped through the button
@@ -3669,7 +3786,7 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     NSString *text = [_output selectedText];
     if (text == nil || text.length == 0) return;
     [UIPasteboard generalPasteboard].string = text;
-    [self keyHaptic];
+    [TXHaptics success];
 }
 
 // The exit drag: a downward pan that begins in the top strip of the
@@ -3844,6 +3961,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // The only thing the terminal itself does with state: focus the
     // keyboard once the shell is up, so the user can type at once.
     if (state == TermXStateRunning) {
+        // The boot-success haptic is the Startup screen's (it
+        // owns the boot transition); firing here too would
+        // double it as the terminal presents.
+        _bootFailureHapticFired = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_guestStatusLabel.hidden = YES;
             [self->_input becomeFirstResponder];
@@ -3868,6 +3989,10 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // in engine.log. (State changes can arrive off the main thread,
     // hence the dispatch.)
     if (state == TermXStateFailed || state == TermXStateStopped) {
+        if (state == TermXStateFailed && !_bootFailureHapticFired) {
+            _bootFailureHapticFired = YES;
+            [TXHaptics error];
+        }
         // The guest is dead: an in-flight paste has nowhere to go.
         [self tx_cancelPaste];
         NSString *headline = state == TermXStateFailed
@@ -4158,9 +4283,9 @@ static const NSInteger kTXFindMaximumQueryLength = 512;
     row.spacing = 4;
     row.alignment = UIStackViewAlignmentCenter;
     [bar addSubview:row];
-    // Plain icons on the bar's glass, like the keys on the
-    // toolbar's glass: a glass button inside a glass container
-    // doubles the ring. They join _keyButtons so a theme change
+    // Plain icons on the bar's glass: a glass button inside a
+    // glass container doubles the ring. They join _keyButtons
+    // so a theme change
     // re-tints them with the rest of the chrome.
     UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration
         configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
@@ -4267,7 +4392,7 @@ static const NSInteger kTXFindMaximumQueryLength = 512;
     barMaxWidth.active = YES;
 }
 
-// The Find key on the secondary row.
+// The Find key in the chain.
 - (void)onFind {
     [self tx_openFind];
 }
