@@ -260,16 +260,17 @@ static const CGFloat kTXKeyChainSpacing = 2;
 @end
 
 // Liquid Glass for the custom views that really need it: the
-// find bar. Apple's doc says standard bars and buttons pick
-// up Liquid Glass automatically, and custom backgrounds only
-// interfere — so the buttons inside a glass surface are plain
-// icons, never glass buttons of their own, and a button standing
-// alone over the terminal is a glass button itself:
-// glass on glass is the double ring the user saw (a glass
-// container's edge plus the button's own glass edge). The key
-// chain has no glass surface behind it — each key is its own
-// glass button (see keyButton:). The sidebar is not glass any
-// more: it is pure black, the Grok sidebar's shape.
+// key row toolbar and the find bar. Apple's doc says standard
+// bars and buttons pick up Liquid Glass automatically, and
+// custom backgrounds only interfere — so the buttons inside a
+// glass surface are plain icons, never glass buttons of their
+// own, and a button standing alone over the terminal is a glass
+// button itself: glass on glass is the double ring the user saw
+// (a glass container's edge plus the button's own glass edge).
+// The key chain sits on one glass surface (the toolbar, with
+// its layer shadow zeroed so it casts no drop shadow); each key
+// is also a glass button (see keyButton:). The sidebar is not
+// glass any more: it is pure black, the Grok sidebar's shape.
 static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
     UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -349,6 +350,7 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     NSMutableArray<UIButton *> *_keyButtons; // every key-row button, re-tinted on theme change
     UIButton *_panelButton; // top Sessions button, re-tinted on theme change
     UIButton *_addButton; // top + button, re-tinted on theme change
+    UIVisualEffectView *_toolbarGlass; // key-row glass, hidden under Reduce Transparency
     UILabel *_sidebarTitleLabel; // sidebar header title, first sidebar element for VoiceOver
     UIView *_sidebarDismissOverlay; // transparent strip over the peeking terminal, tap closes the sidebar
     UIView *_sidebarBackgroundView; // panel bg: solid black with a gradient mask fading its right edge into the blur
@@ -686,18 +688,19 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 
     // The keyboard toolbar: one horizontally scrolling chain of
     // circular glass keys riding above the software keyboard.
-    // The bar itself is a transparent container with no glass
-    // background and no shadow — the Liquid Glass pill that used
-    // to sit behind the keys read as a raised, shadowed bar, so
-    // it is gone; each key carries its own glass
-    // (glassButtonConfiguration in keyButton:). The Ghostty view
-    // is full-screen and the grid ends above the bar
-    // (surfaceBottomInset, set from the toolbar's top in
+    // The bar's background is Liquid Glass (the toolbarGlass
+    // below), so the bar reads as glass behind the keys; its
+    // layer shadow is explicitly zeroed, so the glass casts no
+    // drop shadow of its own. Each key also carries its own
+    // glass (glassButtonConfiguration in keyButton:). The
+    // Ghostty view is full-screen and the grid ends above the
+    // bar (surfaceBottomInset, set from the toolbar's top in
     // viewDidLayoutSubviews), so the prompt, on the grid's last
     // row, stays readable above the keys. It is a container, not
     // an element: VoiceOver reads the key buttons inside it, not
-    // the bar. Under Reduce Transparency the bar gets an opaque
-    // fill instead (see tx_applyAccessibilityDisplaySettings).
+    // the bar. Under Reduce Transparency the glass is hidden and
+    // the bar gets an opaque fill instead (see
+    // tx_applyAccessibilityDisplaySettings).
     UIView *toolbar = [[UIView alloc] init];
     _toolbar = toolbar;
     toolbar.backgroundColor = [UIColor clearColor];
@@ -710,6 +713,30 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     toolbar.layer.shadowOffset = CGSizeZero;
     toolbar.isAccessibilityElement = NO;
     [self.view addSubview:toolbar];
+
+    // The bar's background is Liquid Glass, pinned to the bar's
+    // edges behind the key chain, so the bar reads as glass
+    // instead of a solid dark strip. It takes no touches (the
+    // keys on top of it do). Its layer shadow is zeroed like
+    // the toolbar's, so the glass material itself is the only
+    // shading — no drop shadow behind the bar. Under Reduce
+    // Transparency this glass is hidden and the bar gets an
+    // opaque fill instead (see
+    // tx_applyAccessibilityDisplaySettings).
+    UIVisualEffectView *toolbarGlass = TXLiquidGlassEffectView();
+    _toolbarGlass = toolbarGlass;
+    toolbarGlass.userInteractionEnabled = NO;
+    toolbarGlass.layer.shadowColor = [UIColor clearColor].CGColor;
+    toolbarGlass.layer.shadowOpacity = 0;
+    toolbarGlass.layer.shadowRadius = 0;
+    toolbarGlass.layer.shadowOffset = CGSizeZero;
+    [toolbar addSubview:toolbarGlass];
+    [NSLayoutConstraint activateConstraints:@[
+        [toolbarGlass.topAnchor constraintEqualToAnchor:toolbar.topAnchor],
+        [toolbarGlass.leadingAnchor constraintEqualToAnchor:toolbar.leadingAnchor],
+        [toolbarGlass.trailingAnchor constraintEqualToAnchor:toolbar.trailingAnchor],
+        [toolbarGlass.bottomAnchor constraintEqualToAnchor:toolbar.bottomAnchor],
+    ]];
 
     // The chain: every key in one horizontal stack inside a
     // scroll view, swipe left/right to reach them all — no More
@@ -1909,8 +1936,9 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     // so a key never renders as an empty circle. The rounded glass
     // keys are the look the user asked for back (the bug-hunt pass
     // made them plain glyphs and he called that out), so each key
-    // carries its own glass; the bar behind them is transparent
-    // and shadowless. The foreground stays theme-aware (black
+    // carries its own glass; the bar behind them is glass too,
+    // with its layer shadow zeroed so it casts no drop shadow.
+    // The foreground stays theme-aware (black
     // glyphs on a Light theme, white on dark — see
     // tx_chromeForegroundColor), so the keys read on every theme.
     // The Ctrl/Alt latch still reads: setToggle tints the glass
@@ -3102,16 +3130,17 @@ static const CGFloat kTXKeyChainEdgeZonePt = 36;
 }
 
 // Reduce Transparency / Increase Contrast treatment for the
-// chrome. Under Reduce Transparency the toolbar (transparent
-// otherwise) gets an opaque fill (theme background), the keys
-// get an opaque fill, and the top buttons get an opaque circular
-// backing — translucent glass stays translucent otherwise. Under
-// Increase Contrast the toolbar and the keys gain a 1 pt border.
+// chrome. Under Reduce Transparency the toolbar glass is hidden
+// for an opaque fill (theme background), the keys get an opaque
+// fill, and the top buttons get an opaque circular backing —
+// translucent glass stays translucent otherwise. Under Increase
+// Contrast the toolbar and the keys gain a 1 pt border.
 - (void)tx_applyAccessibilityDisplaySettings {
     BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
     BOOL increaseContrast = UIAccessibilityDarkerSystemColorsEnabled();
     UIColor *bg = [self tx_effectiveTerminalBackgroundColor];
     UIColor *fg = [self tx_chromeForegroundColor];
+    if (_toolbarGlass) _toolbarGlass.hidden = reduceTransparency;
     if (_toolbar) {
         _toolbar.backgroundColor = reduceTransparency ? bg : [UIColor clearColor];
         _toolbar.layer.borderWidth = increaseContrast ? 1 : 0;

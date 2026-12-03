@@ -135,14 +135,28 @@ echo "== link"
 # On-device pairing library: the Rust static library built on the
 # Mac runner (.github/workflows/build-rppairing.yml, or
 # termx/rppairing/build.sh) and dropped here as
-# rppairing-artifact/libtx_rppairing.a. When it is absent the build
-# still links: the C functions in TXRPPairing.h are weak imports and
+# rppairing-artifact/libtx_rppairing.a. TXOnDevicePairing resolves
+# its functions with dlsym(RTLD_DEFAULT, ...) at runtime, so no app
+# object references them: passed as a plain archive argument the
+# linker would drop every member (no undefined symbol pulls them
+# in) and pairing would report "not in this build". Each resolved
+# function is therefore named with -u, which roots it: the linker
+# pulls the archive members that define them (and their transitive
+# deps) and fails the link if any is missing. -export_dynamic puts
+# the globals in the export trie so dlsym finds them. (Not
+# -force_load: the Rust archive carries its own compiler-rt
+# builtins, which duplicate libghostty's compiler_rt.o member for
+# member.) When the archive is absent the build still links and
 # TXOnDevicePairing reports the library missing, so only the file
-# import path works. When it is present, on-device pairing works.
+# import path works.
 RPPAIRING_LIB=""
+RPPAIRING_ROOTS=""
+RPPAIRING_EXPORT=""
 if [ -f "rppairing-artifact/libtx_rppairing.a" ]; then
   RPPAIRING_LIB="rppairing-artifact/libtx_rppairing.a"
-  echo "   linking rppairing-artifact/libtx_rppairing.a"
+  RPPAIRING_ROOTS="-u _tx_rppairing_new -u _tx_rppairing_port -u _tx_rppairing_service_name -u _tx_rppairing_txt_count -u _tx_rppairing_txt_key -u _tx_rppairing_txt_value -u _tx_rppairing_accept -u _tx_rppairing_cancel -u _tx_rppairing_free -u _tx_rppairing_bytes_free -u _tx_rppairing_string_free"
+  RPPAIRING_EXPORT="-export_dynamic"
+  echo "   linking rppairing-artifact/libtx_rppairing.a (11 symbols rooted with -u, exported for dlsym)"
 else
   echo "   no rppairing-artifact/libtx_rppairing.a; host-only pairing (file import only)"
 fi
@@ -166,7 +180,7 @@ ld64.lld-18 -arch arm64 -platform_version ios $MIN 26.5 \
   "$OUT"/TXHaptics.o \
   "$OUT"/vt.o \
   Frameworks/Ghostty/libghostty.a \
-  $RPPAIRING_LIB \
+  $RPPAIRING_ROOTS $RPPAIRING_LIB $RPPAIRING_EXPORT \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework Metal -framework MetalKit \
   -framework CoreText -framework CoreLocation -framework IOSurface \
@@ -247,11 +261,44 @@ else
   echo "   no helper embedded (host-only build)"
 fi
 if [ -n "$RPPAIRING_LIB" ]; then
-  if ! grep -a -q "tx_rppairing_new" "$BIN"; then
-    echo "ERROR: pairing library linked but tx_rppairing_new not in the binary." >&2
+  # Real symbol check, not a string grep: the dlsym names sit in
+  # __cstring either way, so a grep passes even when the linker
+  # dropped the archive. Every function TXOnDevicePairing resolves
+  # must be a defined text symbol AND in the export trie, or
+  # dlsym(RTLD_DEFAULT) will not find it at runtime.
+  NM=""
+  if command -v llvm-nm-18 >/dev/null 2>&1; then NM=llvm-nm-18;
+  elif command -v llvm-nm >/dev/null 2>&1; then NM=llvm-nm; fi
+  OBJDUMP=""
+  if command -v llvm-objdump-18 >/dev/null 2>&1; then OBJDUMP=llvm-objdump-18;
+  elif command -v llvm-objdump >/dev/null 2>&1; then OBJDUMP=llvm-objdump; fi
+  if [ -z "$NM" ] || [ -z "$OBJDUMP" ]; then
+    echo "ERROR: llvm-nm/llvm-objdump not found; cannot verify pairing symbols in the binary." >&2
     exit 1
   fi
-  echo "   on-device pairing library linked"
+  # Grep files, not pipes: under pipefail a grep -q that matches
+  # early SIGPIPEs the writer and the pipeline reports failure.
+  DEFINED_FILE="$(mktemp)"
+  EXPORTED_FILE="$(mktemp)"
+  $NM --defined-only "$BIN" > "$DEFINED_FILE"
+  $OBJDUMP --macho --exports-trie "$BIN" > "$EXPORTED_FILE"
+  for sym in tx_rppairing_new tx_rppairing_port tx_rppairing_service_name \
+             tx_rppairing_txt_count tx_rppairing_txt_key tx_rppairing_txt_value \
+             tx_rppairing_accept tx_rppairing_cancel tx_rppairing_free \
+             tx_rppairing_bytes_free tx_rppairing_string_free; do
+    if ! grep -q " T _$sym\$" "$DEFINED_FILE"; then
+      echo "ERROR: pairing library linked but _$sym is not a defined text symbol in the binary." >&2
+      rm -f "$DEFINED_FILE" "$EXPORTED_FILE"
+      exit 1
+    fi
+    if ! grep -q " _$sym\$" "$EXPORTED_FILE"; then
+      echo "ERROR: _$sym is defined but not exported; dlsym(RTLD_DEFAULT) would miss it." >&2
+      rm -f "$DEFINED_FILE" "$EXPORTED_FILE"
+      exit 1
+    fi
+  done
+  rm -f "$DEFINED_FILE" "$EXPORTED_FILE"
+  echo "   on-device pairing library linked (11 tx_rppairing_* symbols defined and exported)"
 else
   echo "   on-device pairing library absent (file import only)"
 fi
