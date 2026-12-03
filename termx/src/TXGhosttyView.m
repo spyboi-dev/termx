@@ -307,8 +307,8 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
     // and an erase seen with no printable output since. When both
     // have been seen on the primary screen, the next byte that
     // draws (the shell's fresh prompt) is preceded by a
-    // cursor-down to the last grid row, so the prompt lands just
-    // above the key row instead of behind the status bar.
+    // cursor-down to the boot prompt row, so the prompt lands
+    // below the top buttons instead of behind the status bar.
     TXOutputParseState _parseState;
     NSMutableData *_sequenceBuffer;
     BOOL _stringIsOsc; // OSC also ends on BEL; the other strings do not
@@ -751,15 +751,16 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
 // the shell draws its fresh prompt wherever the clear left the
 // cursor: home, row 1 — behind the status bar and the floating
 // top buttons, because the grid is edge-to-edge at the top. The
-// prompt the user types at rests on the grid's last row, just
-// above the key row. So guest output is scanned as it is fed:
+// prompt belongs where the boot prompt opens: the first row
+// fully below the top chrome (clearPromptRow, the controller's
+// tx_bootPromptRow). So guest output is scanned as it is fed:
 // when a clear cluster completes on the primary screen (a home
 // and an erase with no printable output since), a cursor-down
-// to the last row is inserted before the next byte that draws,
-// and the prompt lands there. Typing, wrapping and scrolling
-// then behave exactly as they do at rest, because the grid and
-// the cursor really are at the bottom — no rendering offset, so
-// mouse, selection and scroll mapping stay native.
+// to that row is inserted before the next byte that draws, and
+// the prompt lands there, near the top. Typing then flows
+// downward from the boot row and output scrolls once it reaches
+// the bottom — no rendering offset, so mouse, selection and
+// scroll mapping stay native.
 //
 // The scan is a small VT parser over the output stream, stateful
 // across chunks (a sequence split across two console chunks is
@@ -779,7 +780,7 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
 // Ctrl+L needs no special case: readline's clear-and-redraw
 // emits the same home+erase, then redraws the prompt and the
 // current input from the cursor, so the redraw lands on the
-// last row with the input intact.
+// boot row with the input intact.
 //
 // The boot clear does not pass through here: it is host output
 // (feedHostOutput:), written exactly as composed, so the boot
@@ -797,15 +798,38 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
     _clearEdSeen = NO;
 }
 
+// The row the clear padding moves the cursor to: the boot
+// prompt row the controller set (clearPromptRow), clamped to
+// the live grid. Unset (0), the view computes the same row
+// itself — safe-area top + 60 over the live row height, the
+// controller's tx_bootPromptRow formula — so the padding lands
+// right even before the controller's first refresh.
+- (NSUInteger)tx_clearPromptRow {
+    NSUInteger row = _clearPromptRow;
+    if (row == 0) {
+        CGFloat targetY = self.safeAreaInsets.top + 60;
+        CGFloat gridHeight = self.bounds.size.height - _surfaceBottomInset;
+        CGFloat rowHeight = (_viewportRows > 0 && gridHeight > 0)
+            ? gridHeight / _viewportRows
+            : TXTermFontSize() * 1.2;
+        if (rowHeight <= 0) rowHeight = TXTermFontSize() * 1.2;
+        row = (NSUInteger)ceil(targetY / rowHeight);
+    }
+    if (_viewportRows > 0 && row >= _viewportRows) row = _viewportRows - 1;
+    return row;
+}
+
 // A cluster-ending byte or sequence is about to be emitted: pad
-// the cursor to the last row first if a clear is armed, then
-// the cluster is over either way.
+// the cursor to the boot prompt row first if a clear is armed,
+// then the cluster is over either way.
 - (void)tx_endClearClusterInto:(NSMutableData *)out {
-    if ([self tx_clearArmed] && _viewportRows > 1) {
+    NSUInteger promptRow = [self tx_clearPromptRow];
+    if ([self tx_clearArmed] && _viewportRows > 1 && promptRow > 0) {
         char pad[16];
-        int n = snprintf(pad, sizeof(pad), "\x1B[%uB", (unsigned)(_viewportRows - 1));
+        int n = snprintf(pad, sizeof(pad), "\x1B[%luB", (unsigned long)promptRow);
         if (n > 0) [out appendBytes:pad length:(NSUInteger)n];
-        TXLogEngine(@"Clear: prompt padded to last row (rows=%u)", (unsigned)_viewportRows);
+        TXLogEngine(@"Clear: prompt padded to boot row %lu (rows=%u)",
+                    (unsigned long)promptRow, (unsigned)_viewportRows);
     }
     [self tx_resetClearCluster];
 }
@@ -1157,7 +1181,7 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
 
 // One feed path for guest and host bytes. Guest bytes pass the
 // clear handling (tx_transformedOutput:) so a primary-screen
-// clear leaves the prompt on the last row; host bytes (the boot
+// clear leaves the prompt on the boot row; host bytes (the boot
 // clear) are written exactly as composed. The transform runs
 // before buffering, so the parser state advances in stream
 // order even while the surface is unsized; live output reaches
@@ -1203,7 +1227,7 @@ typedef NS_ENUM(NSInteger, TXOutputParseState) {
 // instead of reaching the guest as a second answer. The clear
 // handling still runs: the parser's alternate-screen state must
 // match the surface's after the replay, and a history that ends
-// on a cleared prompt lands it on the last row like live output.
+// on a cleared prompt lands it on the boot row like live output.
 - (void)feedGuestOutputReplay:(NSData *)data {
     [self tx_feedOutput:data replay:YES transform:YES];
 }

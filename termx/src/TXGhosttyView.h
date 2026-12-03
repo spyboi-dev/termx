@@ -79,13 +79,25 @@ typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
 @property (nonatomic, readonly) uint16_t viewportColumns;
 @property (nonatomic, readonly) uint16_t viewportRows;
 
+// The row a fresh prompt opens on after a clear: the boot
+// prompt row, the first row fully below the top chrome (the
+// floating panel/+ buttons), so `clear` puts the prompt where
+// the boot prompt opens — near the top, clear of the status
+// bar — not at the bottom above the key row. The controller
+// sets it from its tx_bootPromptRow and refreshes it on layout
+// and on every grid resize. 0 means unset: the view then
+// computes the same row itself (safe-area top + 60 over the
+// live row height), so the padding is never wrong.
+@property (nonatomic) NSUInteger clearPromptRow;
+
 // Guest console bytes into the terminal. Safe before the surface
 // exists: they are buffered and flushed once it is sized. A
 // primary-screen clear in the stream (the `clear` command,
-// Ctrl+L) is padded with a cursor-down to the last grid row, so
-// the shell's fresh prompt lands just above the key row instead
-// of behind the status bar; the alternate screen is never
-// padded (see tx_transformedOutput: in the implementation).
+// Ctrl+L) is padded with a cursor-down to clearPromptRow, so
+// the shell's fresh prompt lands on the boot row below the top
+// buttons instead of behind the status bar; the alternate
+// screen is never padded (see tx_transformedOutput: in the
+// implementation).
 - (void)feedGuestOutput:(NSData *)data;
 
 // Host-generated terminal control bytes (the boot clear and its

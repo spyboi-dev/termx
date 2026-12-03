@@ -560,6 +560,13 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     // gives (cols, rows), the push takes (rows, cols).
     _output.onViewportSizeChange = ^(uint16_t cols, uint16_t rows) {
         [engine pushWinsizeRows:rows cols:cols];
+        // The grid reflowed (pinch zoom, rotation, keyboard):
+        // refresh the clear prompt row from the new row height,
+        // so a `clear` after the resize pads to the live boot
+        // row. The viewport ivars are already updated when this
+        // fires, so tx_bootPromptRow reads the new grid.
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) strongSelf->_output.clearPromptRow = [strongSelf tx_bootPromptRow];
     };
     // A guest program wants to read the host clipboard (OSC 52 /
     // Kitty read): confirm first, instead of silently handing it
@@ -3806,6 +3813,12 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         }
         _output.surfaceBottomInset = inset;
     }
+    // Keep the clear prompt row current with the layout (safe
+    // area, keyboard, rotation): a `clear` pads the fresh
+    // prompt to this row, the same row the boot prompt opens
+    // on. The grid-resize callback refreshes it too, for font
+    // changes that reflow without a layout pass.
+    _output.clearPromptRow = [self tx_bootPromptRow];
     if (!_sidebarVisible && _sidebarLeadingConstraint) {
         CGFloat sidebarWidth = self.view.bounds.size.width * kTXSidebarWidthFraction;
         if (sidebarWidth > 0) _sidebarLeadingConstraint.constant = -sidebarWidth;
