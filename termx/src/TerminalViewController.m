@@ -1121,20 +1121,23 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     sidebarBackground.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarView addSubview:sidebarBackground];
     _sidebarBackgroundView = sidebarBackground;
-    // A faint vertical sheen on the panel itself: white 0.07 at
-    // the top fading to nothing at the bottom. The 0.60 panel
-    // only reads as frosted glass where the blur behind it has
-    // content, and the terminal's text is sparse (mostly top
-    // and right), so the panel's middle was still a flat black
-    // void on device (9d054fe). This sheen is the panel's own
-    // depth — it is there even with no terminal content behind
-    // it — and it is a sublayer of the background view, so the
-    // right-edge mask fades it out with the rest of the bg.
+    // A faint vertical sheen on the panel itself: a whisper of
+    // white at the top fading to nothing at the bottom. The
+    // 0.60 panel only reads as frosted glass where the blur
+    // behind it has content, and the terminal's text is sparse
+    // (mostly top and right), so the panel's middle was still a
+    // flat black void on device (9d054fe). This sheen is the
+    // panel's own depth — it is there even with no terminal
+    // content behind it — and it is a sublayer of the
+    // background view, so the right-edge mask fades it out
+    // with the rest of the bg. Kept very low at the top: at
+    // 0.07 it pooled behind the header title as a visible glow
+    // once the blurred prompt sat behind it.
     CAGradientLayer *sheen = [CAGradientLayer layer];
     sheen.startPoint = CGPointMake(0.5, 0.0);
     sheen.endPoint = CGPointMake(0.5, 1.0);
-    sheen.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.07].CGColor,
-                     (id)[UIColor colorWithWhite:1.0 alpha:0.02].CGColor,
+    sheen.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.035].CGColor,
+                     (id)[UIColor colorWithWhite:1.0 alpha:0.01].CGColor,
                      (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
     sheen.locations = @[@0.0, @0.5, @1.0];
     [sidebarBackground.layer addSublayer:sheen];
@@ -1609,55 +1612,86 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
 }
 
 // The terminal's visible screen text, rendered and blurred.
-// The text is laid out as the terminal lays it out (one line
-// per viewport row, monospace at the terminal's font size, line
-// height 1.2x), so the blur shows the terminal's actual
-// content as soft light — the prompt and the typed lines read
-// as glowing bands behind the panel. Returns nil when the
-// screen has no text.
+// The text is laid out on the terminal's own grid: one string
+// per viewport row (visibleScreenRowTexts splits wrapped lines
+// at the column boundary), drawn at the grid's cell size and
+// origin, so the blurred bands sit exactly where the terminal's
+// text sits — behind the panel and in the peeking strip alike.
+// An earlier version drew logical lines from the top at
+// fontSize * 1.2, which drifted off the grid after the first
+// wrapped line and left bright, near-sharp fragments in the
+// wrong place. Returns nil when the screen has no text.
 - (UIImage *)tx_sidebarBlurredTerminalTextImage {
-    NSString *text = [_output visibleScreenText] ?: @"";
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    NSArray<NSString *> *rows = [_output visibleScreenRowTexts];
     NSUInteger nonEmpty = 0;
-    for (NSString *line in lines) {
-        if (line.length > 0) nonEmpty++;
+    NSCharacterSet *blanks = [NSCharacterSet whitespaceCharacterSet];
+    for (NSString *row in rows) {
+        if ([row stringByTrimmingCharactersInSet:blanks].length > 0) nonEmpty++;
     }
     if (nonEmpty == 0) return nil;
-    TXLogEngine(@"Sidebar blur: text %lu non-empty lines of %lu", (unsigned long)nonEmpty, (unsigned long)lines.count);
+    TXLogEngine(@"Sidebar blur: text %lu non-empty rows of %lu", (unsigned long)nonEmpty, (unsigned long)rows.count);
     CGSize size = self.view.bounds.size;
     if (size.width <= 0 || size.height <= 0) return nil;
-    CGFloat fontSize = TXTermFontSize();
-    UIFont *font = [UIFont monospacedSystemFontOfSize:fontSize weight:UIFontWeightRegular];
-    CGFloat lineHeight = fontSize * 1.2;
+    NSUInteger columns = _output.viewportColumns;
+    NSUInteger rowCount = _output.viewportRows;
+    if (columns == 0 || rowCount == 0) return nil;
+    // The grid's rect in this view's coordinates: the Ghostty
+    // view's frame, shortened at the bottom by the surface
+    // inset (the key row / keyboard reservation), divided into
+    // the live cell size.
+    CGRect gridRect = [_output convertRect:_output.bounds toView:self.view];
+    CGFloat gridHeight = gridRect.size.height - _output.surfaceBottomInset;
+    if (gridHeight <= 0) gridHeight = gridRect.size.height;
+    CGFloat cellWidth = gridRect.size.width / (CGFloat)columns;
+    CGFloat cellHeight = gridHeight / (CGFloat)rowCount;
+    // Monospaced advance is 0.6 em: the point size whose advance
+    // is exactly one cell keeps rendered columns on the
+    // terminal's columns, so the peeking strip shows the same
+    // text the terminal shows there.
+    UIFont *font = [UIFont monospacedSystemFontOfSize:cellWidth / 0.6 weight:UIFontWeightRegular];
     NSDictionary *attrs = @{NSFontAttributeName: font,
                             NSForegroundColorAttributeName: [UIColor whiteColor]};
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    CGFloat textTopInset = (cellHeight - font.lineHeight) / 2;
+    // Render at 1x: the blur downscales to a quarter of the
+    // point size, so rendering at screen scale first would only
+    // make the radius effectively smaller (sharper glyphs).
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = 1.0;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor blackColor] setFill];
+        [TXTerminalThemeBackgroundColor() setFill];
         CGContextFillRect(ctx.CGContext, CGRectMake(0, 0, size.width, size.height));
-        for (NSUInteger i = 0; i < lines.count; i++) {
-            NSString *line = lines[i];
-            if (line.length == 0) continue;
-            [line drawAtPoint:CGPointMake(0, i * lineHeight) withAttributes:attrs];
+        for (NSUInteger r = 0; r < rows.count; r++) {
+            NSString *row = rows[r];
+            if (row.length == 0) continue;
+            CGFloat y = gridRect.origin.y + (CGFloat)r * cellHeight + textTopInset;
+            [row drawAtPoint:CGPointMake(gridRect.origin.x, y) withAttributes:attrs];
         }
     }];
     return [self tx_blurredImageFromImage:image];
 }
 
-// Downscale to a quarter, desaturate, blur, and let the image
-// view upscale it — faster, and the upscale adds softness. The
-// blur is desaturated on purpose: it is a backdrop texture, not
-// the terminal's colors, and a teal prompt or cyan output blurred
-// at full saturation reads as a colored fog in the peek strip
-// (9d054fe on device); gray, it reads as soft text. The radius
-// is 8 at quarter scale (~32 full-res px, about one font
-// height), so the glyphs stay readable as soft text; radius 20
-// smeared them into fog.
+// Downscale to a quarter of the point size, desaturate, blur,
+// and let the image view upscale it — faster, and the upscale
+// adds softness. The quarter is of the point size, not of the
+// pixel size: quartering a 3x render leaves the radius at
+// ~11 pt effective and the glyphs stay near-sharp (the sharp
+// fragment seen through the panel on device); quartering the
+// point size makes radius 8 worth ~32 pt, so the text reads
+// as soft bands. The blur is desaturated on purpose: it is a
+// backdrop texture, not the terminal's colors, and a teal
+// prompt or cyan output blurred at full saturation reads as a
+// colored fog in the peek strip (9d054fe on device); gray, it
+// reads as soft text. The output image's scale is set so its
+// point size equals the source's: the image view then shows
+// it 1:1 with the screen instead of stretching it.
 - (UIImage *)tx_blurredImageFromImage:(UIImage *)image {
     CGImageRef cg = image.CGImage;
-    if (!cg) return nil;
+    if (!cg || image.size.width <= 0) return nil;
     CIImage *input = [CIImage imageWithCGImage:cg];
-    CIImage *small = [input imageByApplyingTransform:CGAffineTransformMakeScale(0.25, 0.25)];
+    CGFloat factor = 0.25 / MAX(image.scale, 0.01);
+    CIImage *small = [input imageByApplyingTransform:CGAffineTransformMakeScale(factor, factor)];
     CIFilter *gray = [CIFilter filterWithName:@"CIColorControls"];
     [gray setValue:small forKey:kCIInputImageKey];
     [gray setValue:@(0) forKey:kCIInputSaturationKey];
@@ -1669,7 +1703,8 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     CIContext *ci = [CIContext contextWithOptions:nil];
     CGImageRef outCG = [ci createCGImage:out fromRect:out.extent];
     if (!outCG) return nil;
-    UIImage *blurred = [UIImage imageWithCGImage:outCG];
+    CGFloat outScale = (CGFloat)CGImageGetWidth(outCG) / image.size.width;
+    UIImage *blurred = [UIImage imageWithCGImage:outCG scale:outScale orientation:UIImageOrientationUp];
     CGImageRelease(outCG);
     return blurred;
 }
@@ -2430,6 +2465,21 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
             // the slide settles, so a future log shows the
             // on-screen frames, not just the pre-animation ones.
             [self tx_logSidebarState:@"open-settled"];
+            // Regenerate the backdrop now that the keyboard has
+            // finished dismissing and the grid has its settled
+            // geometry: the first render is taken while the
+            // keyboard is still up, so its row count and cell
+            // height describe the covered grid, and the blurred
+            // text would sit off the terminal's rows once the
+            // grid expands. Same content, correct alignment.
+            if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+                UIImage *settled = [self tx_sidebarBlurredSnapshot];
+                if (settled) {
+                    _sidebarBlurImageView.image = settled;
+                    _sidebarBlurImageView.hidden = NO;
+                    _sidebarDimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.30];
+                }
+            }
         }
         if (!visible) {
             // The blur and the dim are hidden once faded out, so

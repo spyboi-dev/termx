@@ -2391,6 +2391,29 @@ static NSUInteger TXCharOffsetForCellColumn(NSString *row, NSUInteger col) {
     return lines;
 }
 
+// The visible screen split into viewport rows: each logical
+// line's segments become the row strings they occupy, so index
+// r is exactly what viewport row r shows. The sidebar backdrop
+// renders these at the grid's own cell geometry, which keeps
+// the blurred text aligned with the terminal behind the panel.
+- (NSArray<NSString *> *)visibleScreenRowTexts {
+    if (!_surface || _viewportColumns == 0 || _viewportRows == 0) return @[];
+    NSMutableArray<NSString *> *rows = [NSMutableArray arrayWithCapacity:_viewportRows];
+    for (NSUInteger i = 0; i < _viewportRows; i++) [rows addObject:@""];
+    for (NSDictionary *line in [self tx_logicalLines]) {
+        NSString *text = line[@"text"];
+        for (NSDictionary *segment in line[@"segments"]) {
+            NSUInteger row = [segment[@"row"] unsignedIntegerValue];
+            if (row >= _viewportRows) continue;
+            NSUInteger cellStart = [segment[@"cellStart"] unsignedIntegerValue];
+            NSUInteger start = TXCharOffsetForCellColumn(text, cellStart);
+            NSUInteger end = TXCharOffsetForCellColumn(text, cellStart + _viewportColumns);
+            rows[row] = [text substringWithRange:NSMakeRange(start, end - start)];
+        }
+    }
+    return rows;
+}
+
 // The longest prefix of a detector match that is a valid link
 // (RFC 3986 character rules). NSDataDetector over-matches when
 // text follows a URL with no space: it swallowed a following

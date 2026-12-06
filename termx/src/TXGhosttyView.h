@@ -216,6 +216,13 @@ typedef NS_ENUM(NSInteger, TXGhosttySearchEvent) {
 // ready yet.
 - (NSString *)visibleScreenText;
 
+// The visible screen as one string per viewport row (exactly
+// viewportRows entries, index = viewport row; wrapped logical
+// lines split at the column boundary), for rendering a backdrop
+// aligned with the terminal grid. Empty when the surface is not
+// ready yet.
+- (NSArray<NSString *> *)visibleScreenRowTexts;
+
 // The swipe-to-scroll pan (one finger, scrolls the scrollback),
 // exposed so the controller can gate it on the long-press
 // selection gesture: a hold-and-drag must extend the selection,

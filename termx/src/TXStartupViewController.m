@@ -515,6 +515,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     self.cardView.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.12] CGColor];
     self.cardView.clipsToBounds = YES;
     self.cardView.translatesAutoresizingMaskIntoConstraints = NO;
+    // The card hugs its rows: its height is the sum of the row
+    // heights and nothing else. Required hugging/compression keep
+    // the column stack from stretching the card (and a row inside
+    // it) to fill the scroll viewport.
+    [self.cardView setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [self.cardView setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     self.cardGlass = TXLiquidGlassEffectView();
     self.cardGlass.userInteractionEnabled = NO;
     [self.cardView addSubview:self.cardGlass];
@@ -598,8 +604,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // The setup column: brand, status, progress, the stage card,
     // then the footnotes, centred at phone width on iPad. Content
     // starts in the upper third (the top spacer, set in
-    // viewDidLayoutSubviews); the flexible spacer at the bottom
-    // hands the screen's foot to the actions.
+    // viewDidLayoutSubviews). The column's height is its natural
+    // content height: nothing ties it to the scroll frame, so no
+    // arranged view is stretched to fill the viewport. Clearance
+    // from the bottom-pinned actions comes from the scroll view's
+    // bottom content inset (viewDidLayoutSubviews), and the top
+    // spacer shrinks toward 48 pt when a taller state (crash
+    // notice, download detail) needs the room to fit at rest.
     UIView *bottomSpacer = [[UIView alloc] init];
     bottomSpacer.translatesAutoresizingMaskIntoConstraints = NO;
     [bottomSpacer.heightAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
@@ -705,7 +716,11 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         columnWidth,
         [stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-24],
         [self.scrollView.contentLayoutGuide.widthAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor],
-        [self.scrollView.contentLayoutGuide.heightAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.heightAnchor],
+        // No content-height >= frame-height constraint: it forced
+        // the column to fill the viewport and the stack's Fill
+        // distribution pushed the spare height into the card.
+        // Content height is the column's natural height; taller
+        // content (accessibility text sizes) scrolls.
         [self.actionsContainer.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
         [self.actionsContainer.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:24],
         [self.actionsContainer.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-24],
@@ -784,12 +799,30 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [super viewDidLayoutSubviews];
     // Content starts in the upper third, as on Apple's setup
     // screens: at least 48 pt down, else a tenth of the height.
+    // When a taller state would push the column's foot behind
+    // the bottom-pinned actions, the spacer gives up room first
+    // (down to its 48 pt floor) so the column still fits at
+    // rest; anything taller than that scrolls, cleared by the
+    // bottom inset below. The column height is recovered from
+    // the content size (top spacer + column + 24 pt foot).
     CGFloat topSpacer = MAX(48, self.view.bounds.size.height * 0.10);
+    CGFloat actionsTop = CGRectGetMinY(self.actionsContainer.frame);
+    CGFloat columnHeight = self.scrollView.contentSize.height - self.topSpacerConstraint.constant - 24;
+    if (columnHeight > 0 && actionsTop > 0) {
+        CGFloat fittingTop = actionsTop - 8 - columnHeight;
+        topSpacer = MIN(topSpacer, MAX(48, fittingTop));
+    }
     if (fabs(self.topSpacerConstraint.constant - topSpacer) > 0.5) {
         self.topSpacerConstraint.constant = topSpacer;
     }
-    // Nothing scrolls under the actions unseen.
-    CGFloat bottomInset = self.view.bounds.size.height - CGRectGetMinY(self.actionsContainer.frame) + 8;
+    // Nothing scrolls under the actions unseen: the bottom
+    // inset is the actions container's height plus the safe
+    // area and spacing below it, so the column's foot can
+    // always scroll fully clear of the pinned actions. The
+    // container height already reflects hidden Cancel/Start
+    // buttons and accessibility-size stacking, and this runs
+    // on every layout pass, so the inset tracks it.
+    CGFloat bottomInset = CGRectGetHeight(self.actionsContainer.frame) + self.view.safeAreaInsets.bottom + 16 + 8;
     if (fabs(self.scrollView.contentInset.bottom - bottomInset) > 0.5) {
         UIEdgeInsets insets = self.scrollView.contentInset;
         insets.bottom = bottomInset;
@@ -1005,6 +1038,19 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [labels.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-8],
         [labels.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
     ]];
+    // The row's height is its labels plus 8 pt top and bottom
+    // (the 56 pt floor in the card loop still applies when the
+    // labels are shorter). Without this equality the row height
+    // is underdetermined — only >= 56 with centred labels — and
+    // the solver stretches a row to absorb spare column height,
+    // which is what blew the card up on device. Priority 999 so
+    // the 56 pt floor wins for short rows, keeping the labels
+    // centred there.
+    NSLayoutConstraint *rowHeight = [row.heightAnchor constraintEqualToAnchor:labels.heightAnchor constant:16];
+    rowHeight.priority = 999;
+    rowHeight.active = YES;
+    [row setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [row setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     [self.rowIcons addObject:icon];
     [self.rowChecks addObject:check];
