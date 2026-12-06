@@ -3,7 +3,6 @@
 #import "TXStartupViewController.h"
 #import "TXHaptics.h"
 #import "KernEngine.h"
-#import "TXAboutViewController.h"
 #import "TXLog.h"
 #import "TXLogViewController.h"
 #import "TXStartupShaderView.h"
@@ -55,7 +54,7 @@ static UIFont *TXMonospacedDigitFont(UIFontTextStyle style, UIFontWeight weight)
     return [UIFont fontWithDescriptor:descriptor size:0];
 }
 
-// The capsule progress bar: a 5 pt track with a teal fill whose
+// The capsule progress bar: a 4 pt track with a teal fill whose
 // width is the real bootProgress fraction, sprung to each new
 // value. While the image downloads, a light band sweeps the fill
 // (ShipSwift's shimmer: a 50%-of-fill diagonal band, 0.4 s hold
@@ -106,7 +105,7 @@ static UIFont *TXMonospacedDigitFont(UIFontTextStyle style, UIFontWeight weight)
 }
 
 - (CGSize)intrinsicContentSize {
-    return CGSizeMake(UIViewNoIntrinsicMetric, 5);
+    return CGSizeMake(UIViewNoIntrinsicMetric, 4);
 }
 
 - (void)layoutSubviews {
@@ -222,37 +221,34 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 @property (nonatomic, strong) UIView *statusRowView;
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UILabel *timerLabel;
 @property (nonatomic, strong) UIView *progressBlockView;
 @property (nonatomic, strong) TXStartupProgressView *progressView;
 @property (nonatomic, strong) UILabel *progressDetailLabel;
 @property (nonatomic, strong) UIView *cardView;
 @property (nonatomic, strong) UIVisualEffectView *cardGlass;
 @property (nonatomic, strong) UIView *cardSolid;
-@property (nonatomic, strong) UILabel *reasonLabel;
-// Crash notice: shown when the last guest session ended in a guest
-// panic or kernel abort (see KernEngine.lastSessionCrashed). The
-// auto-boot is held until the user chooses Start anyway or Start
-// fresh, so a crash is never silently booted into again.
-@property (nonatomic, strong) UILabel *crashLabel;
-// Background note: the honest one-liner about the guest pausing
-// when the app backgrounds (see KernEngine enterBackground).
-@property (nonatomic, strong) UILabel *infoLabel;
-@property (nonatomic, assign) BOOL crashChoiceShown; // refreshCrashNotice's verdict, read by refreshButtons in the same refresh pass. Derived scratch, not flow state: it is recomputed every refresh, so it stays here.
+@property (nonatomic, assign) BOOL crashChoiceShown; // refreshCrashNotice's verdict, read by tx_refreshDecisionUI in the same refresh pass. Derived scratch, not flow state: it is recomputed every refresh, so it stays here.
 @property (nonatomic, strong) MTKView *guestView; // the guest framebuffer; never seen
 @property (nonatomic, strong) UIView *actionsContainer;
-@property (nonatomic, strong) UIStackView *logAboutStack;
-@property (nonatomic, strong) UIButton *actionButton; // Install (or Start when the guest is powered off), by state
-// Cancel, visible only while downloading: stops the download and
-// returns to Idle ("Download cancelled — tap Install to resume").
-@property (nonatomic, strong) UIButton *cancelButton;
-// Secondary action, visible only when the guest is stopped and an
-// update is available: boots the installed image as-is, so the user
-// is never forced to update. The update stays available afterwards.
-@property (nonatomic, strong) UIButton *startButton;
+// The one standing button: a small centred Log pill. Every
+// decision (install size, update, crash choice, cancel) arrives
+// as a sheet when it is needed, OpenCode-style — the window
+// itself is informational.
 @property (nonatomic, strong) UIButton *logButton;
-@property (nonatomic, strong) UIButton *aboutButton;
-@property (nonatomic, strong) UIButton *eraseButton; // small destructive text button
+// The one exception: after an in-session Shut Down returns here
+// with the guest powered off, a contextual Start pill appears
+// above Log, or the app would dead-end. Cold launches auto-boot
+// and never show it (see tx_refreshDecisionUI).
+@property (nonatomic, strong) UIButton *startPill;
+// Decision-sheet presentation flags: each sheet shows once per
+// entry into its state (the poll runs every 0.5 s, so the flag —
+// not the poll — decides), and resets when the state leaves.
+@property (nonatomic, assign) BOOL crashSheetShown;
+@property (nonatomic, assign) BOOL updateSheetShown;
+// The storage picker auto-presents once per appearance; Cancel
+// leaves the window not-installed until the next appearance or a
+// tap on the System image row.
+@property (nonatomic, assign) BOOL storagePickerShownThisAppearance;
 @property (nonatomic, strong) NSMutableArray<UIView *> *rowIcons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *rowChecks;
 @property (nonatomic, strong) NSMutableArray<UIActivityIndicatorView *> *rowSpinners;
@@ -425,7 +421,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self.tileView.layer addSublayer:self.tileHighlightLayer];
 
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.font = TXPreferredFont(UIFontTextStyleTitle1, UIFontWeightBold);
+    titleLabel.font = TXPreferredFont(UIFontTextStyleLargeTitle, UIFontWeightBold);
     titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [UIColor whiteColor];
     titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -436,13 +432,15 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     UIStackView *brand = [[UIStackView alloc] initWithArrangedSubviews:@[tileWrap, titleLabel]];
     brand.axis = UILayoutConstraintAxisVertical;
     brand.alignment = UIStackViewAlignmentCenter;
-    brand.spacing = 16;
+    brand.spacing = 12;
     brand.translatesAutoresizingMaskIntoConstraints = NO;
     self.brandView = brand;
 
-    // Status: the teal dot and the phase word, centred, with the
-    // elapsed timer under them. The dot is 8 pt (half is its
-    // corner radius, a derived value, not a theme token).
+    // Status: the teal dot and the phase word, centred, on one
+    // line. The elapsed timer rides in the progress detail line
+    // below (see refresh), not on a line of its own. The dot is
+    // 8 pt (half is its corner radius, a derived value, not a
+    // theme token).
     self.statusDot = [[UIView alloc] init];
     self.statusDot.backgroundColor = TXStartupTeal();
     self.statusDot.layer.cornerRadius = 4;
@@ -451,7 +449,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self.statusDot.heightAnchor constraintEqualToConstant:8].active = YES;
 
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.font = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
+    self.statusLabel.font = TXPreferredFont(UIFontTextStyleBody, UIFontWeightRegular);
     self.statusLabel.adjustsFontForContentSizeCategory = YES;
     self.statusLabel.textColor = TXStartupTeal();
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
@@ -467,18 +465,9 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     statusRow.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusRowView = statusRow;
 
-    self.timerLabel = [[UILabel alloc] init];
-    self.timerLabel.font = TXMonospacedDigitFont(UIFontTextStyleFootnote, UIFontWeightRegular);
-    self.timerLabel.adjustsFontForContentSizeCategory = YES;
-    self.timerLabel.textColor = TXThemeSecondaryTextColor();
-    self.timerLabel.textAlignment = NSTextAlignmentCenter;
-    self.timerLabel.text = @"0:00";
-    self.timerLabel.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIStackView *statusBlock = [[UIStackView alloc] initWithArrangedSubviews:@[statusRow, self.timerLabel]];
+    UIStackView *statusBlock = [[UIStackView alloc] initWithArrangedSubviews:@[statusRow]];
     statusBlock.axis = UILayoutConstraintAxisVertical;
     statusBlock.alignment = UIStackViewAlignmentCenter;
-    statusBlock.spacing = 4;
     statusBlock.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusBlockView = statusBlock;
 
@@ -487,7 +476,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // KernEngine.bootProgress) — with the real figures under it.
     self.progressView = [[TXStartupProgressView alloc] init];
     self.progressDetailLabel = [[UILabel alloc] init];
-    self.progressDetailLabel.font = TXMonospacedDigitFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.progressDetailLabel.font = TXMonospacedDigitFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
     self.progressDetailLabel.adjustsFontForContentSizeCategory = YES;
     self.progressDetailLabel.textColor = TXThemeSecondaryTextColor();
     self.progressDetailLabel.textAlignment = NSTextAlignmentCenter;
@@ -500,13 +489,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
     UIStackView *progressBlock = [[UIStackView alloc] initWithArrangedSubviews:@[self.progressView, self.progressDetailLabel]];
     progressBlock.axis = UILayoutConstraintAxisVertical;
-    progressBlock.spacing = 8;
+    progressBlock.spacing = 6;
     progressBlock.translatesAutoresizingMaskIntoConstraints = NO;
     self.progressBlockView = progressBlock;
 
     // The checklist card: glass (the solid card colour under Reduce
     // Transparency) with 20 pt continuous corners, holding the
-    // four rows. Rows size to their content (56 pt minimum) so
+    // four rows. Rows size to their content (48 pt minimum) so
     // accessibility text wraps instead of clipping.
     self.cardView = [[UIView alloc] init];
     self.cardView.layer.cornerRadius = 20;
@@ -548,7 +537,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [NSLayoutConstraint activateConstraints:@[
             [row.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor],
             [row.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
-            [row.heightAnchor constraintGreaterThanOrEqualToConstant:56],
+            [row.heightAnchor constraintGreaterThanOrEqualToConstant:48],
             previousRow ? [row.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor] : [row.topAnchor constraintEqualToAnchor:self.cardView.topAnchor],
         ]];
         if (previousRow) {
@@ -557,7 +546,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             sep.translatesAutoresizingMaskIntoConstraints = NO;
             [self.cardView addSubview:sep];
             [NSLayoutConstraint activateConstraints:@[
-                [sep.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:56],
+                [sep.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:48],
                 [sep.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
                 [sep.heightAnchor constraintEqualToConstant:1.0 / [UIScreen mainScreen].scale],
                 [sep.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor],
@@ -567,65 +556,43 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     }
     [self.cardView.bottomAnchor constraintEqualToAnchor:previousRow.bottomAnchor].active = YES;
 
-    // Plain-words reason, shown only when a step failed.
-    self.reasonLabel = [[UILabel alloc] init];
-    self.reasonLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
-    self.reasonLabel.adjustsFontForContentSizeCategory = YES;
-    self.reasonLabel.textColor = TXThemeReasonTextColor();
-    self.reasonLabel.textAlignment = NSTextAlignmentCenter;
-    self.reasonLabel.numberOfLines = 0;
-    self.reasonLabel.hidden = YES;
-    self.reasonLabel.translatesAutoresizingMaskIntoConstraints = NO;
-
-    // Crash notice: the last run ended in a guest panic or kernel
-    // abort. Shown only when the engine says so (see
-    // refreshCrashNotice); the auto-boot waits for the user's choice.
-    self.crashLabel = [[UILabel alloc] init];
-    self.crashLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
-    self.crashLabel.adjustsFontForContentSizeCategory = YES;
-    self.crashLabel.textColor = [UIColor systemRedColor];
-    self.crashLabel.textAlignment = NSTextAlignmentCenter;
-    self.crashLabel.numberOfLines = 0;
-    self.crashLabel.hidden = YES;
-    self.crashLabel.translatesAutoresizingMaskIntoConstraints = NO;
-
-    // Background note, always visible: the guest pauses when the app
-    // backgrounds (its disk is saved first) and resumes on return.
-    // It does not run in the background — say so plainly.
-    self.infoLabel = [[UILabel alloc] init];
-    self.infoLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
-    self.infoLabel.adjustsFontForContentSizeCategory = YES;
-    self.infoLabel.textColor = TXThemeSecondaryTextColor();
-    self.infoLabel.textAlignment = NSTextAlignmentCenter;
-    self.infoLabel.numberOfLines = 0;
-    self.infoLabel.text = @"When you leave the app, the guest pauses and its disk is saved first. It doesn't run in the background.";
-    self.infoLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    // The window's few tap targets beyond the Log pill: the card
+    // returns to the terminal while the guest is up, the progress
+    // area and the System image row offer Cancel while
+    // downloading, and the System image row retries the install
+    // when nothing is installed. Each handler checks the state
+    // and stands down otherwise, so the gestures never fight.
+    // VoiceOver gets the same actions as custom actions on the
+    // rows (see setRow:).
+    [self.cardView addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tx_cardTapped)]];
+    [progressBlock addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tx_progressTapped)]];
+    [self.rowViews[(NSUInteger)TXBootStepImage] addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tx_systemImageRowTapped)]];
 
     // The setup column: brand, status, progress, the stage card,
-    // then the footnotes, centred at phone width on iPad. Content
-    // starts in the upper third (the top spacer, set in
-    // viewDidLayoutSubviews). The column's height is its natural
-    // content height: nothing ties it to the scroll frame, so no
-    // arranged view is stretched to fill the viewport. Clearance
-    // from the bottom-pinned actions comes from the scroll view's
-    // bottom content inset (viewDidLayoutSubviews), and the top
-    // spacer shrinks toward 48 pt when a taller state (crash
-    // notice, download detail) needs the room to fit at rest.
+    // centred at phone width on iPad — nothing else stands on
+    // the window. The tile-to-card group sits vertically centred
+    // in the space above the bottom-pinned actions (the top
+    // spacer, set in viewDidLayoutSubviews). The column's height
+    // is its natural content height: nothing ties it to the
+    // scroll frame, so no arranged view is stretched to fill the
+    // viewport. Clearance from the actions comes from the scroll
+    // view's bottom content inset (viewDidLayoutSubviews), and
+    // the top spacer gives up centring toward 48 pt when a taller
+    // state (a two-line download detail, accessibility text)
+    // needs the room to fit at rest.
     UIView *bottomSpacer = [[UIView alloc] init];
     bottomSpacer.translatesAutoresizingMaskIntoConstraints = NO;
     [bottomSpacer.heightAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
     [bottomSpacer setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisVertical];
     [bottomSpacer setContentCompressionResistancePriority:1 forAxis:UILayoutConstraintAxisVertical];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[brand, statusBlock, progressBlock, self.cardView, self.reasonLabel, self.crashLabel, self.infoLabel, bottomSpacer]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[brand, statusBlock, progressBlock, self.cardView, bottomSpacer]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 0;
-    [stack setCustomSpacing:16 afterView:brand];
-    [stack setCustomSpacing:16 afterView:statusBlock];
-    [stack setCustomSpacing:24 afterView:progressBlock];
+    [stack setCustomSpacing:12 afterView:brand];
+    [stack setCustomSpacing:12 afterView:statusBlock];
+    [stack setCustomSpacing:16 afterView:progressBlock];
     [stack setCustomSpacing:12 afterView:self.cardView];
-    [stack setCustomSpacing:8 afterView:self.reasonLabel];
-    [stack setCustomSpacing:8 afterView:self.crashLabel];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.scrollView = [[UIScrollView alloc] init];
@@ -637,52 +604,30 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self.view addSubview:self.scrollView];
     [self.scrollView addSubview:stack];
 
-    // All controls live here, on this screen, and nowhere else:
-    // Install is the only action button — one tap installs, then
-    // the engine boots itself and the terminal opens on its own.
-    // Log opens the live log view. The terminal window has no
-    // buttons at all. The Start button is the exception: it appears
-    // only when the guest is stopped and an update is available, so
-    // the user can boot the installed image as-is instead of
-    // updating. A hidden arranged subview collapses in the stack,
-    // so it takes no space when it is not needed. The actions sit
-    // in the bottom safe area; the scroll content's bottom inset
+    // The window is informational, like the OpenCode startup
+    // window: one small centred Log pill near the bottom, and
+    // every decision arrives as a sheet when it is needed (see
+    // tx_maybePresentDecisionSheet). About lives on the sidebar
+    // title and in Settings; Erase lives in the boot-failure
+    // sheet and Settings Reset. The one exception is the Start
+    // pill: after an in-session Shut Down the guest is powered
+    // off with no auto-boot left this launch, so a contextual
+    // Start appears above Log instead of dead-ending. A hidden
+    // arranged subview collapses in the stack, so it takes no
+    // space when it is not needed. The actions sit in the bottom
+    // safe area; the scroll content's bottom inset
     // (viewDidLayoutSubviews) keeps the column clear of them.
-    self.actionButton = [self primaryButtonWithTitle:@"Install" action:@selector(actionTapped)];
-    self.cancelButton = [self buttonWithTitle:@"Cancel" action:@selector(cancelDownloadTapped)];
-    self.cancelButton.hidden = YES;
-    self.startButton = [self buttonWithTitle:@"Start" action:@selector(startTapped)];
-    self.startButton.hidden = YES;
     self.logButton = [self buttonWithTitle:@"Log" action:@selector(logTapped)];
-    self.aboutButton = [self buttonWithTitle:@"About" action:@selector(aboutTapped)];
-    // Log and About share a row at equal width; at accessibility
-    // text sizes they stack so neither label squeezes (see
-    // traitCollectionDidChange).
-    self.logAboutStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.logButton, self.aboutButton]];
-    self.logAboutStack.axis = UILayoutConstraintAxisHorizontal;
-    self.logAboutStack.distribution = UIStackViewDistributionFillEqually;
-    self.logAboutStack.spacing = 12;
-    self.logAboutStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.logButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [self.logButton.widthAnchor constraintGreaterThanOrEqualToConstant:104].active = YES;
+    self.startPill = [self primaryButtonWithTitle:@"Start" action:@selector(tx_startPillTapped)];
+    self.startPill.hidden = YES;
 
-    // Erase data disk: small, destructive, clearly separate. The
-    // persistent data disk is the guest's saved state; when it is
-    // broken, this is the only way back short of deleting the app.
-    self.eraseButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.eraseButton setTitle:@"Erase data disk…" forState:UIControlStateNormal];
-    self.eraseButton.titleLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
-    self.eraseButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [self.eraseButton setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
-    [self.eraseButton setTitleColor:[[UIColor systemRedColor] colorWithAlphaComponent:0.4] forState:UIControlStateDisabled];
-    self.eraseButton.translatesAutoresizingMaskIntoConstraints = NO;
-    // 44 pt hit area: a bare text button is ~20 pt tall and easy
-    // to miss. The height only pads the tap target; with no
-    // background fill it still reads as a text button.
-    [self.eraseButton.heightAnchor constraintEqualToConstant:44].active = YES;
-    [self.eraseButton addTarget:self action:@selector(eraseTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionButton, self.cancelButton, self.startButton, self.logAboutStack, self.eraseButton]];
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.startPill, self.logButton]];
     actions.axis = UILayoutConstraintAxisVertical;
-    actions.spacing = 12;
+    // Centred pills at content width, not full-width bars.
+    actions.alignment = UIStackViewAlignmentCenter;
+    actions.spacing = 8;
     actions.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.actionsContainer = [[UIView alloc] init];
@@ -727,7 +672,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [self.actionsContainer.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [self.actionsContainer.widthAnchor constraintLessThanOrEqualToConstant:520],
         actionsWidth,
-        [actions.topAnchor constraintEqualToAnchor:self.actionsContainer.topAnchor constant:12],
+        [actions.topAnchor constraintEqualToAnchor:self.actionsContainer.topAnchor constant:8],
         [actions.leadingAnchor constraintEqualToAnchor:self.actionsContainer.leadingAnchor],
         [actions.trailingAnchor constraintEqualToAnchor:self.actionsContainer.trailingAnchor],
         [actions.bottomAnchor constraintEqualToAnchor:self.actionsContainer.bottomAnchor],
@@ -762,6 +707,9 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.startupVisible = YES;
+    // A fresh appearance may auto-present the storage picker
+    // again if the install is still waiting on a size.
+    self.storagePickerShownThisAppearance = NO;
     if (!self.didEntrance) [self tx_prepareEntrance];
     [self applyAccessibilityDisplaySettings];
 }
@@ -797,23 +745,48 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Content starts in the upper third, as on Apple's setup
-    // screens: at least 48 pt down, else a tenth of the height.
-    // When a taller state would push the column's foot behind
-    // the bottom-pinned actions, the spacer gives up room first
-    // (down to its 48 pt floor) so the column still fits at
-    // rest; anything taller than that scrolls, cleared by the
-    // bottom inset below. The column height is recovered from
-    // the content size (top spacer + column + 24 pt foot).
+    // The tile-to-card group sits vertically centred in the
+    // space above the bottom-pinned actions, so the space above
+    // the tile matches the space below the card (footnotes plus
+    // the gap to the actions). When a taller state would push
+    // the column's foot behind the actions, centring gives up
+    // room first (down to the 48 pt floor) so the column still
+    // fits at rest; anything taller than that scrolls, cleared
+    // by the bottom inset below. The column height is recovered
+    // from the content size (top spacer + column + 24 pt foot),
+    // and the group height is the card's bottom edge in stack
+    // coordinates.
     CGFloat topSpacer = MAX(48, self.view.bounds.size.height * 0.10);
     CGFloat actionsTop = CGRectGetMinY(self.actionsContainer.frame);
     CGFloat columnHeight = self.scrollView.contentSize.height - self.topSpacerConstraint.constant - 24;
     if (columnHeight > 0 && actionsTop > 0) {
+        CGFloat groupHeight = CGRectGetMaxY(self.cardView.frame);
+        if (groupHeight <= 0 || groupHeight > columnHeight) groupHeight = columnHeight;
+        topSpacer = (actionsTop - groupHeight) / 2;
         CGFloat fittingTop = actionsTop - 8 - columnHeight;
-        topSpacer = MIN(topSpacer, MAX(48, fittingTop));
+        topSpacer = MIN(topSpacer, fittingTop);
+        topSpacer = MAX(48, topSpacer);
     }
     if (fabs(self.topSpacerConstraint.constant - topSpacer) > 0.5) {
         self.topSpacerConstraint.constant = topSpacer;
+    }
+    // Each row detail wraps within the width left beside its
+    // title (card width minus the 48 pt icon zone, the 16 pt
+    // trailing inset, an 8 pt gap, and the title's own width):
+    // one line when it fits, a tight second line when it does
+    // not. The wrap width is set here because the card width is
+    // only known after layout.
+    CGFloat cardWidth = self.cardView.bounds.size.width;
+    if (cardWidth > 0) {
+        for (NSInteger i = 0; i < (NSInteger)self.rowDetails.count; i++) {
+            UILabel *detail = self.rowDetails[(NSUInteger)i];
+            UILabel *title = self.rowTitles[(NSUInteger)i];
+            CGFloat available = cardWidth - 48 - 16 - 8 - ceil(title.intrinsicContentSize.width);
+            available = MAX(80, available);
+            if (fabs(detail.preferredMaxLayoutWidth - available) > 0.5) {
+                detail.preferredMaxLayoutWidth = available;
+            }
+        }
     }
     // Nothing scrolls under the actions unseen: the bottom
     // inset is the actions container's height plus the safe
@@ -835,16 +808,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
-    // Log and About stack at accessibility text sizes so neither
-    // label squeezes; the button configurations re-run so their
-    // fonts follow the new text size.
-    BOOL accessibilitySize = UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
-    self.logAboutStack.axis = accessibilitySize ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
-    [self.actionButton setNeedsUpdateConfiguration];
-    [self.cancelButton setNeedsUpdateConfiguration];
-    [self.startButton setNeedsUpdateConfiguration];
+    // The button configurations re-run so their fonts follow the
+    // new text size.
     [self.logButton setNeedsUpdateConfiguration];
-    [self.aboutButton setNeedsUpdateConfiguration];
+    [self.startPill setNeedsUpdateConfiguration];
 }
 
 // Reduce Transparency: the shader drops to plain black and the
@@ -873,7 +840,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 - (NSArray<UIView *> *)tx_entranceViews {
     return @[self.brandView, self.statusBlockView, self.progressBlockView, self.cardView,
-             self.reasonLabel, self.crashLabel, self.infoLabel, self.actionsContainer];
+             self.actionsContainer];
 }
 
 // First appearance only: the brand arrives at the swap pose (scale
@@ -915,9 +882,6 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         @[self.statusBlockView, @0.02],
         @[self.progressBlockView, @0.04],
         @[self.cardView, @0.06],
-        @[self.reasonLabel, @0.08],
-        @[self.crashLabel, @0.08],
-        @[self.infoLabel, @0.08],
         @[self.actionsContainer, @0.10],
     ];
     for (NSArray *group in groups) {
@@ -960,7 +924,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     self.glowView.transform = CGAffineTransformIdentity;
     // A press interrupted by leaving (the terminal presenting
     // mid-tap) must not strand a button scaled or dimmed.
-    for (UIButton *button in @[self.actionButton, self.cancelButton, self.startButton, self.logButton, self.aboutButton]) {
+    for (UIButton *button in @[self.logButton, self.startPill]) {
         [button.layer removeAllAnimations];
         button.alpha = 1;
         button.transform = CGAffineTransformIdentity;
@@ -972,13 +936,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     row.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIView *icon = [[UIView alloc] init];
-    // Half of the 28 pt icon: a derived value, not a theme token.
-    icon.layer.cornerRadius = 14;
-    icon.layer.borderWidth = 2;
+    // Half of the 20 pt icon: a derived value, not a theme token.
+    icon.layer.cornerRadius = 10;
+    icon.layer.borderWidth = 1.5;
     icon.layer.borderColor = [TXThemeDimmedColor() CGColor];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
-    [icon.widthAnchor constraintEqualToConstant:28].active = YES;
-    [icon.heightAnchor constraintEqualToConstant:28].active = YES;
+    [icon.widthAnchor constraintEqualToConstant:20].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:20].active = YES;
 
     UIImageView *check = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]];
     check.tintColor = [UIColor whiteColor];
@@ -989,8 +953,8 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [NSLayoutConstraint activateConstraints:@[
         [check.centerXAnchor constraintEqualToAnchor:icon.centerXAnchor],
         [check.centerYAnchor constraintEqualToAnchor:icon.centerYAnchor],
-        [check.widthAnchor constraintEqualToConstant:16],
-        [check.heightAnchor constraintEqualToConstant:16],
+        [check.widthAnchor constraintEqualToConstant:11],
+        [check.heightAnchor constraintEqualToConstant:11],
     ]];
 
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -1004,7 +968,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     ]];
 
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.font = TXPreferredFont(UIFontTextStyleBody, UIFontWeightMedium);
+    titleLabel.font = TXPreferredFont(UIFontTextStyleBody, UIFontWeightSemibold);
     titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [UIColor whiteColor];
     titleLabel.numberOfLines = 0;
@@ -1015,42 +979,44 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     detailLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
     detailLabel.adjustsFontForContentSizeCategory = YES;
     detailLabel.textColor = TXThemeSecondaryTextColor();
-    // Uncapped lines: the row grows with the text (56 pt minimum),
-    // so accessibility sizes wrap instead of truncating. setRow:
-    // still caps the text itself at 100 characters; the full text
-    // stays in the log.
-    detailLabel.numberOfLines = 0;
+    // Right-aligned on the title's line, like the OpenCode stage
+    // rows: one line when it fits, a tight second line when the
+    // text is too long for the width beside the title, then
+    // truncation. The wrap width is set in viewDidLayoutSubviews.
+    // setRow: still caps the text itself at 100 characters; the
+    // full text stays in the log (and, on failure, in the reason
+    // label under the card).
+    detailLabel.textAlignment = NSTextAlignmentRight;
+    detailLabel.numberOfLines = 2;
+    detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [detailLabel setContentHuggingPriority:250 forAxis:UILayoutConstraintAxisHorizontal];
+    [detailLabel setContentCompressionResistancePriority:250 forAxis:UILayoutConstraintAxisHorizontal];
     detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, detailLabel]];
-    labels.axis = UILayoutConstraintAxisVertical;
-    labels.spacing = 2;
-    labels.translatesAutoresizingMaskIntoConstraints = NO;
-
     [row addSubview:icon];
-    [row addSubview:labels];
+    [row addSubview:titleLabel];
+    [row addSubview:detailLabel];
     [NSLayoutConstraint activateConstraints:@[
         [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
         [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [labels.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
-        [labels.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
-        [labels.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:8],
-        [labels.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-8],
-        [labels.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
+        [titleLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [detailLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:titleLabel.trailingAnchor constant:8],
+        [detailLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
+        [detailLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [row.heightAnchor constraintGreaterThanOrEqualToAnchor:titleLabel.heightAnchor constant:16],
+        [row.heightAnchor constraintGreaterThanOrEqualToAnchor:detailLabel.heightAnchor constant:16],
     ]];
-    // The row's height is its labels plus 8 pt top and bottom
-    // (the 56 pt floor in the card loop still applies when the
-    // labels are shorter). Without this equality the row height
-    // is underdetermined — only >= 56 with centred labels — and
-    // the solver stretches a row to absorb spare column height,
-    // which is what blew the card up on device. Priority 999 so
-    // the 56 pt floor wins for short rows, keeping the labels
-    // centred there.
-    NSLayoutConstraint *rowHeight = [row.heightAnchor constraintEqualToAnchor:labels.heightAnchor constant:16];
-    rowHeight.priority = 999;
-    rowHeight.active = YES;
+    // The row's height is the taller label plus 8 pt top and
+    // bottom (the 48 pt floor in the card loop still applies
+    // when both labels are shorter). Required hugging and
+    // compression keep the solver from stretching a row to
+    // absorb spare column height, which is what blew the card
+    // up on device before the column's height was freed.
     [row setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [row setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [titleLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [detailLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     [self.rowIcons addObject:icon];
     [self.rowChecks addObject:check];
@@ -1103,15 +1069,15 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 }
 
 // A quiet glass capsule (Cancel, Start, Log, About): subheadline
-// semibold, white on glass, 44 pt minimum height so accessibility
-// text grows it instead of clipping.
+// semibold, white on glass, content width, 40 pt minimum height
+// so accessibility text grows it instead of clipping.
 - (UIButton *)buttonWithTitle:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *config = [UIButtonConfiguration glassButtonConfiguration];
     config.title = title;
     config.baseForegroundColor = [UIColor whiteColor];
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 20, 8, 20);
     config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
         attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
@@ -1122,7 +1088,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         UIButtonConfiguration *c = b.configuration ? [b.configuration copy] : [UIButtonConfiguration glassButtonConfiguration];
         c.baseForegroundColor = [UIColor whiteColor];
         c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        c.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+        c.contentInsets = NSDirectionalEdgeInsetsMake(8, 20, 8, 20);
         c.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
             NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
             attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
@@ -1131,7 +1097,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         b.configuration = c;
     };
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [self tx_addPressFeedbackToButton:button];
     return button;
@@ -1141,9 +1107,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 // prominent glass capsule tinted teal, so it reads as primary at
 // a glance. Log, About and the second Start button stay quiet (see
 // buttonWithTitle). The title is black, not white: white on this
-// teal is 2.6:1, black is 8.08:1. Disabled it stays teal at 0.35
-// alpha — never grey — so it still reads as the same button while
-// "Starting…" or "Downloading…" (the update handler owns that).
+// teal is 2.6:1, black is 8.08:1. Content width with generous
+// padding, 48 pt tall, centred — and shown only when actionable
+// (see tx_refreshDecisionUI). Disabled it stays teal at 0.35 alpha,
+// never grey (the update handler owns that).
 - (UIButton *)primaryButtonWithTitle:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *config = [UIButtonConfiguration prominentGlassButtonConfiguration];
@@ -1151,7 +1118,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     config.baseBackgroundColor = TXStartupTeal();
     config.baseForegroundColor = [UIColor blackColor];
     config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 32, 10, 32);
     config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
         attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
@@ -1163,7 +1130,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         c.baseBackgroundColor = b.enabled ? TXStartupTeal() : [TXStartupTeal() colorWithAlphaComponent:0.35];
         c.baseForegroundColor = [UIColor blackColor];
         c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        c.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+        c.contentInsets = NSDirectionalEdgeInsetsMake(10, 32, 10, 32);
         c.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
             NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
             attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
@@ -1172,7 +1139,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         b.configuration = c;
     };
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.heightAnchor constraintGreaterThanOrEqualToConstant:50].active = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [self tx_addPressFeedbackToButton:button];
     return button;
@@ -1219,17 +1186,20 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     }
     self.previousState = currentState;
     NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.startTime];
-    self.timerLabel.text = [NSString stringWithFormat:@"%lu:%02lu",
-                            (unsigned long)(elapsed / 60), (unsigned long)((NSInteger)elapsed % 60)];
+    // The elapsed time rides at the end of the progress detail
+    // line below, not on a line of its own.
+    NSString *elapsedText = [NSString stringWithFormat:@"%lu:%02lu",
+                             (unsigned long)(elapsed / 60), (unsigned long)((NSInteger)elapsed % 60)];
     [self refreshHeader];
     [self refreshRows];
     [self refreshCrashNotice];
-    [self refreshButtons];
-    // The capsule and its figures, from the same real values the
-    // rows show: the download's own detail string while
-    // downloading, the boot fraction's percent while booting,
-    // nothing otherwise. downloadDetail was already measured for
-    // the System image row in this pass when that row is active;
+    [self tx_refreshDecisionUI];
+    // The capsule and its one detail line, from the same real
+    // values the rows show: the download's own detail string
+    // while downloading, the boot fraction's percent while
+    // booting, the elapsed time at the end of either, nothing
+    // otherwise. downloadDetail was already measured for the
+    // System image row in this pass when that row is active;
     // asking again here returns the same string (the rate only
     // moves when new bytes arrive).
     double bootProgress = [KernEngine shared].bootProgress;
@@ -1237,10 +1207,11 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     double clampedProgress = MIN(MAX(bootProgress, 0), 1);
     NSString *progressDetail = nil;
     if (currentState == TermXStateDownloading) {
-        progressDetail = [self downloadDetail];
+        progressDetail = [NSString stringWithFormat:@"%@ · %@", [self downloadDetail], elapsedText];
         self.progressView.shimmering = YES;
     } else if (currentState == TermXStateBooting) {
-        progressDetail = [NSString stringWithFormat:@"%lld%%", (long long)llround(clampedProgress * 100.0)];
+        progressDetail = [NSString stringWithFormat:@"%lld%% · %@",
+                          (long long)llround(clampedProgress * 100.0), elapsedText];
         self.progressView.shimmering = NO;
     } else {
         self.progressView.shimmering = NO;
@@ -1259,127 +1230,184 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self maybePresentBootFailureSheet];
 }
 
-// The one button follows the engine state, and only the state:
-// Install when nothing is installed (or the last step failed —
-// except a failed Storage step with a disk present, where the
-// button offers erasing the corrupt disk instead, since
-// reinstalling the image would fail on the same disk again),
-// Update when a newer image is available and the guest is stopped
-// (or running — tapping it stops the guest first, then installs),
-// except when the crash choice is showing, where the button is
-// Start anyway instead and Update waits until after the start.
-// Start when the guest is installed but powered off, Terminal when
-// the guest is running and no update is available (the way back
-// after swiping down from the terminal), disabled with the live
-// phase while something is in flight. The boot itself is
-// automatic (see maybeAutoBoot) — there is no Boot button to tap.
-// Erase is live only when nothing is running. The Start button is
-// the second choice when an update is available and the guest is
-// stopped: it boots the installed image as-is, and the update stays
-// available for next time.
-- (void)refreshButtons {
+// The window carries no decision buttons: decisions arrive as
+// sheets when the state needs one, and the one standing
+// exception — the Start pill after an in-session Shut Down —
+// is shown here. The boot itself is automatic on cold launch
+// (see maybeAutoBoot): Ready auto-boots, so a powered-off guest
+// on cold launch starts on its own and never rests in Stopped
+// without an update holding it there. Stopped with no update
+// and no crash choice is therefore the post-shutdown return,
+// and the pill is its way back in.
+- (void)tx_refreshDecisionUI {
     KernEngine *engine = [KernEngine shared];
-    // The Start button lives in two places: the stopped-with-update
-    // state (boot the installed image as-is), and the crash choice
-    // (Start fresh — erase the data disk and boot). In the crash
-    // choice it is the second option next to Start anyway.
-    BOOL crashChoice = self.crashChoiceShown;
-    self.startButton.hidden = !((engine.state == TermXStateStopped && engine.updateAvailable) || crashChoice);
-    if (crashChoice) {
-        [self.startButton setTitle:@"Start fresh" forState:UIControlStateNormal];
-    } else if (engine.state == TermXStateStopped && engine.updateAvailable) {
-        [self.startButton setTitle:@"Start" forState:UIControlStateNormal];
+    self.startPill.hidden = !(engine.state == TermXStateStopped &&
+                              !engine.updateAvailable &&
+                              !self.crashChoiceShown);
+    [self tx_maybePresentDecisionSheet];
+}
+
+// One decision sheet at a time, in priority order: the crash
+// choice outranks the update prompt (Update stays available
+// after starting), and Failed belongs to the boot-failure sheet
+// (see maybePresentBootFailureSheet). Each sheet shows once per
+// entry into its state; the flags reset when the state leaves,
+// so a later entry presents again. Nothing presents over
+// another screen (Log, the terminal, an earlier sheet): the
+// guard returns and the next poll tick tries again.
+- (void)tx_maybePresentDecisionSheet {
+    KernEngine *engine = [KernEngine shared];
+    if (!self.crashChoiceShown) self.crashSheetShown = NO;
+    if (!(engine.state == TermXStateStopped && engine.updateAvailable)) self.updateSheetShown = NO;
+    if (!self.startupVisible || !self.view.window || self.presentedViewController) return;
+    if (engine.state == TermXStateFailed) return;
+    if (self.crashChoiceShown) {
+        if (!self.crashSheetShown) {
+            self.crashSheetShown = YES;
+            [self tx_presentCrashSheet];
+        }
+        return;
     }
-    switch (engine.state) {
-        case TermXStateIdle:
-        case TermXStateFailed:
-            if (engine.state == TermXStateFailed && engine.failedStep == TXBootStepStorage && engine.dataDiskExists) {
-                // A damaged data disk: reinstalling the image would
-                // boot into the same broken disk and fail again.
-                // The button offers the real remedy instead — the
-                // erase confirmation flow (see actionTapped). Once
-                // the disk is gone there is nothing to erase, so the
-                // button goes back to Install.
-                [self.actionButton setTitle:@"Erase data disk and start fresh" forState:UIControlStateNormal];
-            } else {
-                [self.actionButton setTitle:@"Install" forState:UIControlStateNormal];
-            }
-            self.actionButton.enabled = YES;
-            break;
-        case TermXStateStopped:
-            if (crashChoice) {
-                // The crash choice outranks the update prompt:
-                // the crash label promises "Start anyway, or Start
-                // fresh", and there is no way to boot the old image
-                // as-is if this button says Update. Update stays
-                // available after starting.
-                [self.actionButton setTitle:@"Start anyway" forState:UIControlStateNormal];
-            } else if (engine.updateAvailable) {
-                [self.actionButton setTitle:@"Update" forState:UIControlStateNormal];
-            } else {
-                [self.actionButton setTitle:@"Start" forState:UIControlStateNormal];
-            }
-            self.actionButton.enabled = YES;
-            break;
-        case TermXStateReady:
-            if (crashChoice) {
-                // The auto-boot is held for the crash choice (see
-                // maybeAutoBoot): this button is Start anyway.
-                [self.actionButton setTitle:@"Start anyway" forState:UIControlStateNormal];
-                self.actionButton.enabled = YES;
-            } else {
-                [self.actionButton setTitle:@"Starting…" forState:UIControlStateNormal];
-                self.actionButton.enabled = NO;
-            }
-            break;
-        case TermXStateDownloading:
-            [self.actionButton setTitle:@"Downloading…" forState:UIControlStateNormal];
-            self.actionButton.enabled = NO;
-            break;
-        case TermXStateBooting:
-            [self.actionButton setTitle:@"Starting…" forState:UIControlStateNormal];
-            self.actionButton.enabled = NO;
-            break;
-        case TermXStateStopping:
-            [self.actionButton setTitle:@"Stopping…" forState:UIControlStateNormal];
-            self.actionButton.enabled = NO;
-            break;
-        case TermXStateRunning:
-        case TermXStateSuspended:
-            // Suspended behaves like Running here: the guest is up
-            // (frozen, not off), and the button is the way back to
-            // the terminal — the foreground resume runs on its own.
-            if (engine.updateAvailable) {
-                [self.actionButton setTitle:@"Update" forState:UIControlStateNormal];
-                self.actionButton.enabled = YES;
-            } else {
-                // The guest is running and no update is available:
-                // the button is the way back to the terminal after
-                // swiping down to this screen. (An update while
-                // running keeps the Update button above.)
-                [self.actionButton setTitle:@"Terminal" forState:UIControlStateNormal];
-                self.actionButton.enabled = YES;
-            }
-            break;
+    if (engine.state == TermXStateStopped && engine.updateAvailable) {
+        if (!self.updateSheetShown) {
+            self.updateSheetShown = YES;
+            [self tx_presentUpdateSheet];
+        }
+        return;
     }
-    // Cancel is only offered while downloading: stopGuest cancels
-    // the download (resume data is saved) and returns to Idle.
-    self.cancelButton.hidden = (engine.state != TermXStateDownloading);
-    // Erase is live only when nothing is running and a data disk
-    // actually exists: with no disk there is nothing to erase, and
-    // a tap would only ever report failure.
-    self.eraseButton.enabled = (engine.state != TermXStateDownloading &&
-                                engine.state != TermXStateBooting &&
-                                engine.state != TermXStateRunning &&
-                                engine.state != TermXStateStopping &&
-                                engine.state != TermXStateSuspended &&
-                                engine.dataDiskExists);
-    // The primary button stays teal when disabled, only dimmer —
-    // never grey — so it still reads as the same button while
-    // "Starting…" or "Downloading…". Its configurationUpdateHandler
-    // owns that (teal at 0.35 alpha when disabled); nothing to set
-    // here. (The erase button dims via its Disabled title color
-    // instead; it has no fill.)
+    // First install: nothing installed and no data disk yet, so
+    // the size choice gates the install. Present the picker on
+    // appearance; Cancel leaves the window not-installed until
+    // the next appearance or a tap on the System image row.
+    if (engine.state == TermXStateIdle && ![engine guestInstalled] &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:engine.dataDiskPath] &&
+        !self.storagePickerShownThisAppearance) {
+        [self askDataDiskSizeThenInstall];
+    }
+}
+
+// The crash choice as a sheet: the same plain-words copy the
+// old footnote carried, with the two starts as its actions.
+// No Cancel: the auto-boot is held until the user chooses, so
+// a crash is never silently booted into again.
+- (void)tx_presentCrashSheet {
+    KernEngine *engine = [KernEngine shared];
+    // Plain words only: the session message can be a raw kernel
+    // panic line ("Attempted to kill init!"), which means
+    // nothing to the user here. The raw line stays in the log;
+    // the user only needs to know what happened and what the two
+    // choices do.
+    NSString *what = ([engine.lastSessionEnd isEqualToString:@"kernel-abort"] ? @"kernel abort" : @"guest panic");
+    NSString *message = [NSString stringWithFormat:@"The last run crashed (%@). Start anyway, or Start fresh to erase the data disk and begin again.", what];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:nil
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Start anyway" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf tx_startAnyway];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Start fresh" style:UIAlertActionStyleDestructive handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf tx_startFresh];
+        });
+    }]];
+    [TXHaptics warning];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// A newer system image is available and the guest is stopped
+// (the launch check holds it there). Update installs the new
+// image; Start boots the installed one as-is — the update is
+// never forced, and stays available next launch.
+- (void)tx_presentUpdateSheet {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"System image update available"
+                                                                   message:@"A newer system image is available. Update now, or start with the installed image — the update stays available."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Update" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf tx_startUpdate];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Start" style:UIAlertActionStyleDefault handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf tx_startGuest];
+        });
+    }]];
+    sheet.popoverPresentationController.sourceView = self.cardView;
+    sheet.popoverPresentationController.sourceRect = self.cardView.bounds;
+    [TXHaptics impactLight];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Cancel while downloading, reachable without a standing
+// button: a tap on the progress area or the System image row
+// (or their VoiceOver custom actions) presents this sheet.
+- (void)tx_presentCancelDownloadSheet {
+    if ([KernEngine shared].state != TermXStateDownloading) return;
+    if (self.presentedViewController) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Cancel download?"
+                                                                   message:@"The download stops and can resume later."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel download" style:UIAlertActionStyleDestructive handler:^(__kindof UIAlertAction *action) {
+        (void)action;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf cancelDownloadTapped];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Keep downloading" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.progressBlockView;
+    sheet.popoverPresentationController.sourceRect = self.progressBlockView.bounds;
+    [TXHaptics impactLight];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// The window's tap targets. Each checks the state and stands
+// down otherwise.
+- (void)tx_cardTapped {
+    TermXState state = [KernEngine shared].state;
+    if (state == TermXStateRunning || state == TermXStateSuspended) {
+        [self tx_openTerminal];
+    } else if (state == TermXStateFailed) {
+        // The boot-failure sheet was dismissed: a tap on the card
+        // brings its remedies back.
+        self.bootFailureSheetShown = NO;
+        [self maybePresentBootFailureSheet];
+    }
+}
+
+- (void)tx_progressTapped {
+    [self tx_presentCancelDownloadSheet];
+}
+
+- (void)tx_systemImageRowTapped {
+    KernEngine *engine = [KernEngine shared];
+    if (engine.state == TermXStateDownloading) {
+        [self tx_presentCancelDownloadSheet];
+    } else if (engine.state == TermXStateIdle && ![engine guestInstalled]) {
+        [self tx_beginInstall];
+    }
+}
+
+- (void)tx_startPillTapped {
+    [self tx_startGuest];
 }
 
 - (void)refreshHeader {
@@ -1420,7 +1448,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // A phase change swaps the status in place: a short crossfade
     // with a slight settle, and one VoiceOver announcement — not
     // on every poll, only when the words actually change.
-    self.statusLabel.font = TXPreferredFont(UIFontTextStyleSubheadline,
+    self.statusLabel.font = TXPreferredFont(UIFontTextStyleBody,
                                             engine.state == TermXStateFailed ? UIFontWeightSemibold : UIFontWeightRegular);
     BOOL headerChanged = self.lastHeaderText && ![self.lastHeaderText isEqualToString:text];
     if (headerChanged) {
@@ -1446,43 +1474,22 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         self.statusDot.backgroundColor = dot;
     }
     self.lastHeaderText = text;
-
-    // The honest reason, only when a step failed. While it is
-    // downloading, booting or running there is nothing to say.
-    NSString *reason = nil;
-    if (engine.state == TermXStateFailed) {
-        reason = engine.statusText ?: @"Something failed — check the log for the exact reason.";
-        // Cap the raw status text: it can include raw console lines,
-        // and this label is a one-line reason, not a log view.
-        if (reason.length > 200) {
-            reason = [[reason substringToIndex:200] stringByAppendingString:@"…"];
-        }
-    }
-    self.reasonLabel.hidden = (reason == nil);
-    self.reasonLabel.text = reason ?: @"";
+    // No reason line stands on the window: a failure's reason
+    // rides in the boot-failure sheet and in the failed row's
+    // detail, both from the same status text.
 }
 
-// Crash notice (Phase 3): when the last guest session ended in a
-// guest panic or kernel abort, say so on screen with the reason, and
-// hold the auto-boot until the user chooses. The choice is shown
-// only before a boot (Ready/Stopped): once the guest is up, failed,
-// or downloading, the notice has nothing to gate. crashChoiceShown
-// is the verdict refreshButtons reads in the same refresh pass.
+// Crash choice (Phase 3): when the last guest session ended in
+// a guest panic or kernel abort, hold the auto-boot until the
+// user chooses Start anyway or Start fresh in the crash sheet
+// (see tx_presentCrashSheet). The choice gates only before a
+// boot (Ready/Stopped): once the guest is up, failed, or
+// downloading, it has nothing to gate. crashChoiceShown is the
+// verdict tx_refreshDecisionUI reads in the same refresh pass.
 - (void)refreshCrashNotice {
     KernEngine *engine = [KernEngine shared];
-    BOOL show = engine.lastSessionCrashed && !engine.flow.crashAcknowledged &&
-                (engine.state == TermXStateReady || engine.state == TermXStateStopped);
-    self.crashChoiceShown = show;
-    self.crashLabel.hidden = !show;
-    if (show) {
-        // Plain words only: the session message can be a raw kernel
-        // panic line ("Attempted to kill init!"), which means
-        // nothing to the user on this screen. The raw line stays in
-        // the log; here the user only needs to know what happened
-        // and what the two buttons do.
-        NSString *what = ([engine.lastSessionEnd isEqualToString:@"kernel-abort"] ? @"kernel abort" : @"guest panic");
-        self.crashLabel.text = [NSString stringWithFormat:@"The last run crashed (%@). Start anyway, or Start fresh to erase the data disk and begin again.", what];
-    }
+    self.crashChoiceShown = engine.lastSessionCrashed && !engine.flow.crashAcknowledged &&
+                            (engine.state == TermXStateReady || engine.state == TermXStateStopped);
 }
 
 // Each row is driven only by what the engine really reports.
@@ -1616,10 +1623,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     UIActivityIndicatorView *spinner = self.rowSpinners[(NSUInteger)row];
     UILabel *title = self.rowTitles[(NSUInteger)row];
     UILabel *detailLabel = self.rowDetails[(NSUInteger)row];
-    // Cap the detail at 100 characters: the row grows with its
-    // text now, but a long status (the corrupt-disk message, ~152
-    // chars) is still a log line, not a row detail. The full text
-    // stays in the log.
+    // Cap the detail at 100 characters: the row shows at most two
+    // lines of it, and a long status (the corrupt-disk message,
+    // ~152 chars) is still a log line, not a row detail. The full
+    // text stays in the log.
     if (detail.length > 100) {
         detail = [[detail substringToIndex:100] stringByAppendingString:@"…"];
     }
@@ -1637,6 +1644,26 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     }
     self.rowViews[(NSUInteger)row].accessibilityLabel =
         [NSString stringWithFormat:@"%@, %@", title.text, stateWord];
+    // The rows' tap actions, as VoiceOver custom actions: the
+    // System image row offers Cancel download while it runs and
+    // Install while nothing is installed; the Startup row offers
+    // Open terminal once the shell is ready; a failed row offers
+    // Boot options, which re-presents the boot-failure sheet.
+    if (state == TXStartupRowFailed) {
+        self.rowViews[(NSUInteger)row].accessibilityCustomActions =
+            @[[[UIAccessibilityCustomAction alloc] initWithName:@"Boot options" target:self selector:@selector(tx_customBootOptions)]];
+    } else if (row == TXBootStepImage && state == TXStartupRowActive) {
+        self.rowViews[(NSUInteger)row].accessibilityCustomActions =
+            @[[[UIAccessibilityCustomAction alloc] initWithName:@"Cancel download" target:self selector:@selector(tx_customCancelDownload)]];
+    } else if (row == TXBootStepImage && state == TXStartupRowPending) {
+        self.rowViews[(NSUInteger)row].accessibilityCustomActions =
+            @[[[UIAccessibilityCustomAction alloc] initWithName:@"Install" target:self selector:@selector(tx_customInstall)]];
+    } else if (row == TXBootStepStartup && state == TXStartupRowDone) {
+        self.rowViews[(NSUInteger)row].accessibilityCustomActions =
+            @[[[UIAccessibilityCustomAction alloc] initWithName:@"Open terminal" target:self selector:@selector(tx_customOpenTerminal)]];
+    } else {
+        self.rowViews[(NSUInteger)row].accessibilityCustomActions = nil;
+    }
     switch (state) {
         case TXStartupRowDone:
             icon.backgroundColor = TXStartupTeal();
@@ -1670,7 +1697,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             break;
         case TXStartupRowFailed:
             icon.backgroundColor = [UIColor clearColor];
-            icon.layer.borderWidth = 2;
+            icon.layer.borderWidth = 1.5;
             icon.layer.borderColor = [[UIColor systemRedColor] CGColor];
             check.hidden = YES;
             [spinner stopAnimating];
@@ -1680,7 +1707,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             break;
         case TXStartupRowPending:
             icon.backgroundColor = [UIColor clearColor];
-            icon.layer.borderWidth = 2;
+            icon.layer.borderWidth = 1.5;
             icon.layer.borderColor = [TXThemeDimmedColor() CGColor];
             check.hidden = YES;
             [spinner stopAnimating];
@@ -1878,8 +1905,8 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     if (self.presentedViewController) return;
     self.bootFailureSheetShown = YES;
     [TXHaptics error];
-    // The existing status text, capped the same way as the reason
-    // label in refreshHeader: it can carry a raw console line.
+    // The existing status text, capped: it can carry a raw
+    // console line, and this sheet is a reason, not a log view.
     NSString *reason = engine.statusText ?: @"Something failed — check the log for the exact reason.";
     if (reason.length > 200) {
         reason = [[reason substringToIndex:200] stringByAppendingString:@"…"];
@@ -1910,7 +1937,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             [strongSelf logTapped];
         });
     }]];
-    // The remedy follows the actionButton's own condition, not just
+    // The remedy follows the failure's own condition, not just
     // the step: a storage failure with a disk present is fixed by
     // erasing it (reinstalling would boot into the same broken disk
     // again); with no disk there is nothing to erase, so the
@@ -1931,22 +1958,22 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
-                [strongSelf actionTapped];
+                [strongSelf tx_beginInstall];
             });
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.actionButton;
-    sheet.popoverPresentationController.sourceRect = self.actionButton.bounds;
+    sheet.popoverPresentationController.sourceView = self.logButton;
+    sheet.popoverPresentationController.sourceRect = self.logButton.bounds;
     self.bootFailureSheet = sheet;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
-// Manual boot retry: the same three calls as a manual Start (see
-// startTapped and the Stopped branch of actionTapped) — a fresh
-// automatic retry if this boot fails, JIT best-effort, then boot
-// on the guest view. Booting from Failed is the path the automatic
-// retry already uses (see maybeScheduleBootRetry).
+// Manual boot retry: the same three calls as a manual Start
+// (see tx_startGuest) — a fresh automatic retry if this boot
+// fails, JIT best-effort, then boot on the guest view. Booting
+// from Failed is the path the automatic retry already uses (see
+// maybeScheduleBootRetry).
 - (void)retryBootNow {
     KernEngine *engine = [KernEngine shared];
     if (engine.state != TermXStateFailed) return;
@@ -1955,11 +1982,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [engine bootOnView:self.guestView];
 }
 
-// The pending Update: the user tapped Update while the guest was
+// The pending Update: Update was chosen while the guest was
 // running, and the guest has now actually stopped. Install the new
 // image now — the pipeline replaces the image file, which is only
 // safe once the guest is off. If the stop itself failed instead,
-// drop the pending update: the user can tap Update again.
+// drop the pending update: the update sheet offers it again at
+// the next stop.
 - (void)maybeStartPendingUpdate {
     KernEngine *engine = [KernEngine shared];
     if (!engine.flow.updateAfterStop) return;
@@ -1970,17 +1998,18 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [engine installGuestWithCompletion:nil];
     } else if (engine.state == TermXStateFailed) {
         engine.flow.updateAfterStop = NO;
-        TXLogEngine(@"Update: the guest failed to stop — update cancelled, tap Update to try again");
+        TXLogEngine(@"Update: the guest failed to stop — update cancelled, it will be offered again");
     }
 }
 
 // Present the terminal once the shell is really ready. A short
 // beat at full green first, so the user sees every check done. If
 // the log screen is open on top, wait until it closes instead of
-// yanking it away. If About (or another non-Log screen) is open,
-// re-arm instead: closing it presents the terminal. Coming back
-// from the terminal (swipe down from the top edge) does not
-// re-trigger this: the user chose to return.
+// yanking it away. If another screen is open, re-arm instead:
+// closing it presents the terminal. Coming back from the
+// terminal (swipe down from the top edge) does not re-trigger
+// this: the user chose to return, and a tap on the card is the
+// way back (see tx_openTerminal).
 - (void)maybePresentTerminal {
     if ([KernEngine shared].state != TermXStateRunning) return;
     if ([KernEngine shared].flow.terminalPresented) return;
@@ -2021,14 +2050,14 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
                 engine.flow.presentAfterLogCloses = YES;
                 return;
             }
-            // Any other screen (About, the size sheet): the shell
-            // came up while the user was reading it. Re-arm, so
-            // closing it presents the terminal — viewDidAppear
-            // re-enters here once the flag is clear. The check
-            // above guards the manual-Terminal race: if the user
-            // taps Terminal before the re-armed run fires, that
-            // run sees the terminal already presented and stands
-            // down instead of double-presenting.
+            // Any other screen: the shell came up while the user
+            // was reading it. Re-arm, so closing it presents the
+            // terminal — viewDidAppear re-enters here once the
+            // flag is clear. The check above guards the manual
+            // card-tap race: if the user taps the card before the
+            // re-armed run fires, that run sees the terminal
+            // already presented and stands down instead of
+            // double-presenting.
             engine.flow.terminalPresented = NO;
             return;
         }
@@ -2038,12 +2067,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 // First presentation after a boot clears the boot log from the
 // terminal display (clearScreen YES): the user sees a clean screen
-// with just the prompt. Returning to the terminal via the Terminal
-// button passes NO, so the scrollback is never wiped. The boot log
+// with just the prompt. Returning to the terminal via a card tap
+// passes NO, so the scrollback is never wiped. The boot log
 // itself is not lost: it stays in guest.log and engine.log.
 - (void)presentTerminalWithClearScreen:(BOOL)clearScreen {
     // Any terminal presentation consumes the deferred flag: a
-    // manual Terminal tap must not leave it set for a later Log
+    // manual card tap must not leave it set for a later Log
     // close to fire on.
     [KernEngine shared].flow.presentAfterLogCloses = NO;
     TerminalViewController *terminal = [[TerminalViewController alloc] init];
@@ -2055,133 +2084,149 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 // Cancel the in-progress download: stopGuest cancels it (the
 // background session saves resume data) and the engine returns to
-// Idle with "Download cancelled — tap Install to resume".
+// Idle; tapping the System image row resumes the install.
 - (void)cancelDownloadTapped {
     if ([KernEngine shared].state != TermXStateDownloading) return;
     [[KernEngine shared] stopGuest];
 }
 
-// Boot the installed image as-is, update or no update. A manual
-// start earns a fresh automatic retry if this boot fails. The update
-// stays available: updateAvailable is untouched, so the next launch
-// (and the startup screen after this guest stops) still offers it.
-// When the crash choice is showing, this button is Start fresh:
-// erase the data disk, then boot. Erase is the clean path after a
-// crash the saved state may have caused — and it stays a manual tap
-// only, never automatic.
-- (void)startTapped {
+// Start anyway (crash sheet): the user chose to boot into
+// whatever crashed last time. A manual start earns a fresh
+// automatic retry if this boot fails. The crash choice outranks
+// the update prompt, so Update waits until after the start.
+- (void)tx_startAnyway {
     KernEngine *engine = [KernEngine shared];
-    if (engine.lastSessionCrashed && !engine.flow.crashAcknowledged &&
-        (engine.state == TermXStateReady || engine.state == TermXStateStopped)) {
-        NSString *error = nil;
-        if (![engine eraseDataDiskWithError:&error]) {
-            // Do not boot into the same broken disk, and do not hide
-            // the choice: the user can still tap Start anyway. The
-            // failure is shown, not just logged, so the user knows
-            // the disk is still there.
-            TXLogEngine(@"Start fresh: erase failed: %@", error ?: @"?");
-            [self showEraseFailedAlertWithError:error];
-            [self refresh];
-            return;
-        }
-        TXLogEngine(@"Start fresh: data disk erased after the last run crashed — booting clean");
-        [engine.flow acknowledgeCrash];
-        [engine.flow resetRetry];
-        [self autoEnableJITForBoot];
-        [engine bootOnView:self.guestView];
+    if (!engine.lastSessionCrashed || engine.flow.crashAcknowledged) return;
+    if (engine.state != TermXStateReady && engine.state != TermXStateStopped) return;
+    [engine.flow acknowledgeCrash];
+    [engine.flow resetRetry];
+    [self autoEnableJITForBoot];
+    [engine bootOnView:self.guestView];
+}
+
+// Start fresh (crash sheet): erase the data disk, then boot.
+// Erase is the clean path after a crash the saved state may
+// have caused — and it stays a manual choice only, never
+// automatic.
+- (void)tx_startFresh {
+    KernEngine *engine = [KernEngine shared];
+    if (!engine.lastSessionCrashed || engine.flow.crashAcknowledged) return;
+    if (engine.state != TermXStateReady && engine.state != TermXStateStopped) return;
+    NSString *error = nil;
+    if (![engine eraseDataDiskWithError:&error]) {
+        // Do not boot into the same broken disk, and do not hide
+        // the choice: the crash sheet presents again once the
+        // failure alert is dismissed, so Start anyway is still
+        // there. The failure is shown, not just logged, so the
+        // user knows the disk is still there.
+        TXLogEngine(@"Start fresh: erase failed: %@", error ?: @"?");
+        self.crashSheetShown = NO;
+        NSString *errorCopy = error;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf showEraseFailedAlertWithError:errorCopy];
+            [strongSelf refresh];
+        });
         return;
     }
+    TXLogEngine(@"Start fresh: data disk erased after the last run crashed — booting clean");
+    [engine.flow acknowledgeCrash];
+    [engine.flow resetRetry];
+    [self autoEnableJITForBoot];
+    [engine bootOnView:self.guestView];
+}
+
+// Boot the installed image as-is (the Start pill after a Shut
+// Down, and Start in the update sheet). A manual start earns a
+// fresh automatic retry if this boot fails. The update stays
+// available: updateAvailable is untouched, so the next launch
+// (and the next stop) still offers it.
+- (void)tx_startGuest {
+    KernEngine *engine = [KernEngine shared];
     if (engine.state != TermXStateStopped) return;
     [engine.flow resetRetry];
     [self autoEnableJITForBoot];
     [engine bootOnView:self.guestView];
 }
 
-- (void)actionTapped {
+// Update (update sheet): fetch this build's image and swap it
+// in for the next boot. The data disk is untouched, and a
+// failed update leaves the installed image in place (the
+// pipeline swaps only after the new image verifies). The sheet
+// presents while stopped, so the install starts at once; the
+// running branch stays for completeness — a running guest must
+// stop first, and the install starts from the poll tick once
+// the state actually reaches Stopped (see
+// maybeStartPendingUpdate).
+- (void)tx_startUpdate {
     KernEngine *engine = [KernEngine shared];
-    if (engine.lastSessionCrashed && !engine.flow.crashAcknowledged &&
-        (engine.state == TermXStateReady || engine.state == TermXStateStopped)) {
-        // Start anyway: the user chose to boot into whatever crashed
-        // last time. A manual start earns a fresh automatic retry
-        // if this boot fails. The crash choice outranks the update
-        // prompt, so this branch runs before the Update branch
-        // below even when an update is available.
-        [engine.flow acknowledgeCrash];
-        [engine.flow resetRetry];
-        [self autoEnableJITForBoot];
-        [engine bootOnView:self.guestView];
+    if (!engine.updateAvailable) return;
+    if (engine.state == TermXStateRunning || engine.state == TermXStateSuspended) {
+        engine.flow.updateAfterStop = YES;
+        TXLogEngine(@"Update: stopping the guest first");
+        [engine stopGuest];
         return;
     }
-    if (engine.updateAvailable &&
-        (engine.state == TermXStateRunning || engine.state == TermXStateSuspended ||
-         engine.state == TermXStateStopped)) {
-        // Update: fetch this build's image and swap it in for the
-        // next boot. The data disk is untouched — only the live
-        // shell session ends — and a failed update leaves the
-        // installed image in place (the pipeline swaps only after
-        // the new image verifies). When the guest is running (or
-        // suspended — request_stop ends a suspended run the same
-        // way) it must stop first; the install starts from the poll
-        // tick once the state actually reaches Stopped.
-        if (engine.state == TermXStateRunning || engine.state == TermXStateSuspended) {
-            engine.flow.updateAfterStop = YES;
-            TXLogEngine(@"Update: stopping the guest first");
-            [engine stopGuest];
-            return;
-        }
+    if (engine.state != TermXStateStopped) return;
+    [engine.flow resetForInstall];
+    [engine installGuestWithCompletion:nil];
+}
+
+// Begin (or resume) the install: from the storage picker's
+// auto-presentation, a tap on the System image row, and the
+// boot-failure sheet's Reinstall. The install resets the
+// automatic flow, so the Ready state it ends in boots by itself
+// (see maybeAutoBoot), and a boot failure after it gets its one
+// automatic retry. Storage is asked at install time: a new data
+// disk is created by this install, so this is the moment the
+// size matters. When a disk already exists it is reused at its
+// own size, so there is nothing to ask and the install starts
+// at once.
+- (void)tx_beginInstall {
+    KernEngine *engine = [KernEngine shared];
+    if (engine.state != TermXStateIdle && engine.state != TermXStateFailed) return;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:engine.dataDiskPath]) {
         [engine.flow resetForInstall];
         [engine installGuestWithCompletion:nil];
         return;
     }
-    if (engine.state == TermXStateRunning || engine.state == TermXStateSuspended) {
-        // The guest is running (or suspended) and no update is
-        // available (an update while running goes through the branch
-        // above): the button is the way back to the terminal after
-        // swiping down. maybePresentTerminal does not re-present here —
-        // terminalPresented is already YES from the first
-        // auto-presentation — so this tap is the only way back.
-        // No clear: returning must not wipe the scrollback.
-        [self presentTerminalWithClearScreen:NO];
-        return;
-    }
-    if (engine.state == TermXStateStopped) {
-        // The guest is installed but powered off: start it. A manual
-        // start earns a fresh automatic retry if this boot fails.
-        // Tapping Start here is also choosing Start anyway when the
-        // crash choice is showing.
-        [engine.flow acknowledgeCrash];
-        [engine.flow resetRetry];
-        [self autoEnableJITForBoot];
-        [engine bootOnView:self.guestView];
-        return;
-    }
-    if (engine.state == TermXStateFailed && engine.failedStep == TXBootStepStorage && engine.dataDiskExists) {
-        // Corrupt data disk: reinstalling the image would boot into
-        // the same broken disk and fail again, so the button runs
-        // the erase confirmation flow (the same as Erase data disk)
-        // instead of the install flow. After a successful erase
-        // there is no disk left, so refreshButtons shows Install
-        // again.
-        [self eraseTapped];
-        return;
-    }
-    if (engine.state == TermXStateIdle || engine.state == TermXStateFailed) {
-        // A manual Install resets the automatic flow, so the Ready
-        // state it ends in boots by itself (see maybeAutoBoot), and
-        // a boot failure after it gets its one automatic retry.
-        // Storage is asked here, at install time, not on the startup
-        // screen: a new data disk is created by this install, so
-        // this is the moment the size matters. When a disk already
-        // exists it is reused at its own size, so there is nothing
-        // to ask and the install starts at once.
-        if ([[NSFileManager defaultManager] fileExistsAtPath:engine.dataDiskPath]) {
-            [engine.flow resetForInstall];
-            [engine installGuestWithCompletion:nil];
-            return;
-        }
-        [self askDataDiskSizeThenInstall];
-        return;
-    }
+    [self askDataDiskSizeThenInstall];
+}
+
+// Back to the terminal after swiping down from it (a tap on
+// the card, or the Startup row's Open terminal action).
+// maybePresentTerminal does not re-present here —
+// terminalPresented is already YES from the first
+// auto-presentation — so this is the way back. No clear:
+// returning must not wipe the scrollback.
+- (void)tx_openTerminal {
+    TermXState state = [KernEngine shared].state;
+    if (state != TermXStateRunning && state != TermXStateSuspended) return;
+    [self presentTerminalWithClearScreen:NO];
+}
+
+// VoiceOver custom actions on the rows (see setRow:).
+- (BOOL)tx_customCancelDownload {
+    [self tx_presentCancelDownloadSheet];
+    return YES;
+}
+
+- (BOOL)tx_customInstall {
+    [self tx_beginInstall];
+    return YES;
+}
+
+- (BOOL)tx_customOpenTerminal {
+    [self tx_openTerminal];
+    return YES;
+}
+
+- (BOOL)tx_customBootOptions {
+    self.bootFailureSheetShown = NO;
+    [self maybePresentBootFailureSheet];
+    return YES;
 }
 
 // Ask how much storage the new data disk gets, then install. The
@@ -2208,8 +2253,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.actionButton;
-    sheet.popoverPresentationController.sourceRect = self.actionButton.bounds;
+    sheet.popoverPresentationController.sourceView = self.cardView;
+    sheet.popoverPresentationController.sourceRect = self.cardView.bounds;
+    self.storagePickerShownThisAppearance = YES;
+    [TXHaptics impactLight];
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
@@ -2252,6 +2299,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [strongSelf showEraseFailedAlertWithError:errorCopy];
             });
+        } else {
+            // The erase leaves the state Failed with no disk, so
+            // the remedy changed: let the boot-failure sheet
+            // present again (now offering Reinstall) instead of
+            // leaving a Failed window with no way forward.
+            strongSelf.bootFailureSheetShown = NO;
         }
         [strongSelf refresh];
     }]];
@@ -2287,19 +2340,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 // Swipe-dismissed Log sheet (iPad page sheet has no Done tap):
 // the same deferred presentation as logDoneTapped, and the same
-// state re-check. Other sheets (About, the size picker) never set
-// the flag, so nothing fires for them.
+// state re-check. The decision sheets never set the flag, so
+// nothing fires for them.
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
     UIViewController *presented = presentationController.presentedViewController;
     UIViewController *top = presented;
     if ([presented isKindOfClass:[UINavigationController class]]) {
         top = [(UINavigationController *)presented topViewController];
-    }
-    // A swipe-dismissed About sheet never runs aboutDoneTapped, so
-    // clear the deferred flag here too (same reason as there).
-    if ([top isKindOfClass:[TXAboutViewController class]]) {
-        [KernEngine shared].flow.presentAfterLogCloses = NO;
-        return;
     }
     BOOL isLog = [top isKindOfClass:[TXLogViewController class]];
     if (!isLog) return;
@@ -2310,25 +2357,6 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             [self presentTerminalWithClearScreen:YES];
         }
     }
-}
-
-- (void)aboutTapped {
-    TXAboutViewController *aboutVC = [[TXAboutViewController alloc] init];
-    aboutVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(aboutDoneTapped)];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:aboutVC];
-    // On iPad the sheet can be swipe-dismissed instead of Done:
-    // the delegate clears the deferred flag on that path too.
-    nav.presentationController.delegate = self;
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)aboutDoneTapped {
-    // About never consumes the deferred flag, so a flag set while
-    // About was open must not survive: the next Log close would
-    // otherwise present a cleared terminal for a shell that came up
-    // while the user was reading About.
-    [KernEngine shared].flow.presentAfterLogCloses = NO;
-    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 @end
