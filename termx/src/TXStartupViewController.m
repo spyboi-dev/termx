@@ -6,10 +6,13 @@
 #import "TXAboutViewController.h"
 #import "TXLog.h"
 #import "TXLogViewController.h"
+#import "TXStartupShaderView.h"
 #import "TXStikJITCoordinator.h"
 #import "TXTheme.h"
 #import "TerminalViewController.h"
+#import <CoreText/CoreText.h>
 #import <MetalKit/MetalKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 // Andarium's teal, as in the screenshot: the dot, the "Starting"
 // text, the in-progress detail, and the done check circles. It is
@@ -17,6 +20,184 @@
 static UIColor *TXStartupTeal(void) {
     return TXThemeAccentColor();
 }
+
+// A Liquid Glass surface, the same regular glass the terminal's
+// key row uses (TXLiquidGlassEffectView in TerminalViewController).
+static UIVisualEffectView *TXLiquidGlassEffectView(void) {
+    UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+    UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
+    effectView.translatesAutoresizingMaskIntoConstraints = NO;
+    return effectView;
+}
+
+// A Dynamic Type font for a text style at a weight. The descriptor
+// keeps its text style, so adjustsFontForContentSizeCategory on the
+// label tracks the user's text size.
+static UIFont *TXPreferredFont(UIFontTextStyle style, UIFontWeight weight) {
+    UIFontDescriptor *descriptor = [UIFontDescriptor preferredFontDescriptorWithTextStyle:style];
+    descriptor = [descriptor fontDescriptorByAddingAttributes:@{
+        UIFontDescriptorTraitsAttribute: @{UIFontWeightTrait: @(weight)},
+    }];
+    return [UIFont fontWithDescriptor:descriptor size:0];
+}
+
+// The same, with monospaced digits, so the timer and the progress
+// figures do not jitter as their digits change.
+static UIFont *TXMonospacedDigitFont(UIFontTextStyle style, UIFontWeight weight) {
+    UIFontDescriptor *descriptor = [UIFontDescriptor preferredFontDescriptorWithTextStyle:style];
+    descriptor = [descriptor fontDescriptorByAddingAttributes:@{
+        UIFontDescriptorTraitsAttribute: @{UIFontWeightTrait: @(weight)},
+        UIFontDescriptorFeatureSettingsAttribute: @[@{
+            UIFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+            UIFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+        }],
+    }];
+    return [UIFont fontWithDescriptor:descriptor size:0];
+}
+
+// The capsule progress bar: a 5 pt track with a teal fill whose
+// width is the real bootProgress fraction, sprung to each new
+// value. While the image downloads, a light band sweeps the fill
+// (ShipSwift's shimmer: a 50%-of-fill diagonal band, 0.4 s hold
+// then a 1.6 s sweep, repeating). Under Reduce Motion the fill
+// moves without the spring and the band never runs.
+@interface TXStartupProgressView : UIView
+@property (nonatomic, assign, readonly) double progress;
+@property (nonatomic, assign) BOOL shimmering;
+- (void)setProgress:(double)progress animated:(BOOL)animated;
+@end
+
+@implementation TXStartupProgressView {
+    UIView *_trackView;
+    UIView *_fillView;
+    CAGradientLayer *_shimmerLayer;
+    double _progress;
+    BOOL _shimmering;
+    NSInteger _shimmerCycle;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    _trackView = [[UIView alloc] init];
+    _trackView.backgroundColor = TXThemeButtonBackground();
+    _trackView.userInteractionEnabled = NO;
+    [self addSubview:_trackView];
+    _fillView = [[UIView alloc] init];
+    _fillView.backgroundColor = TXStartupTeal();
+    _fillView.clipsToBounds = YES;
+    _fillView.userInteractionEnabled = NO;
+    [self addSubview:_fillView];
+    _shimmerLayer = [CAGradientLayer layer];
+    _shimmerLayer.colors = @[(id)[UIColor clearColor].CGColor,
+                             (id)[[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor,
+                             (id)[UIColor clearColor].CGColor];
+    _shimmerLayer.locations = @[@0, @0.5, @1];
+    _shimmerLayer.startPoint = CGPointMake(0, 0);
+    _shimmerLayer.endPoint = CGPointMake(1, 1);
+    _shimmerLayer.anchorPoint = CGPointMake(0, 0.5);
+    _shimmerLayer.hidden = YES;
+    [_fillView.layer addSublayer:_shimmerLayer];
+    self.isAccessibilityElement = YES;
+    self.accessibilityLabel = @"Startup progress";
+    self.accessibilityTraits = UIAccessibilityTraitUpdatesFrequently;
+    return self;
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(UIViewNoIntrinsicMetric, 5);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _trackView.frame = self.bounds;
+    _trackView.layer.cornerRadius = self.bounds.size.height / 2;
+    _trackView.layer.cornerCurve = kCACornerCurveContinuous;
+    [self tx_layoutFill];
+    if (_shimmering) [self tx_startShimmerCycle];
+}
+
+- (void)tx_layoutFill {
+    _fillView.frame = CGRectMake(0, 0, self.bounds.size.width * _progress, self.bounds.size.height);
+    _fillView.layer.cornerRadius = self.bounds.size.height / 2;
+    _fillView.layer.cornerCurve = kCACornerCurveContinuous;
+}
+
+- (double)progress {
+    return _progress;
+}
+
+- (void)setProgress:(double)progress animated:(BOOL)animated {
+    double clamped = MIN(MAX(progress, 0), 1);
+    if (fabs(clamped - _progress) < 0.0005) {
+        _progress = clamped;
+        return;
+    }
+    _progress = clamped;
+    if (animated && !UIAccessibilityIsReduceMotionEnabled() && self.bounds.size.width > 0) {
+        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            [self tx_layoutFill];
+        } completion:nil];
+    } else {
+        [self tx_layoutFill];
+    }
+}
+
+- (void)setShimmering:(BOOL)shimmering {
+    if (_shimmering == shimmering) {
+        if (shimmering && ![_shimmerLayer animationForKey:@"txShimmer"]) {
+            [self tx_startShimmerCycle];
+        }
+        return;
+    }
+    _shimmering = shimmering;
+    if (shimmering) {
+        [self tx_startShimmerCycle];
+    } else {
+        [_shimmerLayer removeAnimationForKey:@"txShimmer"];
+        _shimmerLayer.hidden = YES;
+    }
+}
+
+// One sweep cycle; the completion restarts it while shimmering, so
+// the band's width and travel track the fill as it grows without a
+// mid-sweep jump. The 2.0 s cycle is ShipSwift's 0.4 s delay plus
+// 1.6 s sweep.
+- (void)tx_startShimmerCycle {
+    if (!_shimmering || UIAccessibilityIsReduceMotionEnabled()) {
+        _shimmerLayer.hidden = YES;
+        return;
+    }
+    CGFloat fillWidth = self.bounds.size.width * _progress;
+    CGFloat bandWidth = MAX(fillWidth * 0.5, 16);
+    _shimmerLayer.hidden = NO;
+    _shimmerLayer.bounds = CGRectMake(0, 0, bandWidth, self.bounds.size.height);
+    _shimmerLayer.position = CGPointMake(-bandWidth, self.bounds.size.height / 2);
+    CAKeyframeAnimation *sweep = [CAKeyframeAnimation animationWithKeyPath:@"position.x"];
+    sweep.values = @[@(-bandWidth), @(-bandWidth), @(fillWidth)];
+    sweep.keyTimes = @[@0, @0.2, @1.0];
+    sweep.duration = 2.0;
+    sweep.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    // The cycle counter keeps a replaced sweep's completion from
+    // restarting the band a second time: only the current cycle's
+    // completion starts the next one.
+    NSInteger cycle = ++_shimmerCycle;
+    __weak typeof(self) weakSelf = self;
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf && strongSelf->_shimmering && strongSelf->_shimmerCycle == cycle) {
+            [strongSelf tx_startShimmerCycle];
+        }
+    }];
+    [_shimmerLayer addAnimation:sweep forKey:@"txShimmer"];
+    [CATransaction commit];
+}
+
+@end
 
 typedef NS_ENUM(NSInteger, TXStartupRowState) {
     TXStartupRowPending, // not started yet: dim hollow circle
@@ -27,10 +208,27 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 };
 
 @interface TXStartupViewController () <UIAdaptivePresentationControllerDelegate>
+@property (nonatomic, strong) TXStartupShaderView *shaderView;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) NSLayoutConstraint *topSpacerConstraint;
+@property (nonatomic, strong) UIView *brandView;
+@property (nonatomic, strong) UIView *tileView;
+@property (nonatomic, strong) UIVisualEffectView *tileGlass;
+@property (nonatomic, strong) UIView *tileSolid;
+@property (nonatomic, strong) CAGradientLayer *tileHighlightLayer;
+@property (nonatomic, strong) UIView *glowView;
+@property (nonatomic, strong) CAGradientLayer *glowLayer;
+@property (nonatomic, strong) UIView *statusBlockView;
+@property (nonatomic, strong) UIView *statusRowView;
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *timerLabel;
-@property (nonatomic, strong) UIProgressView *progressView;
+@property (nonatomic, strong) UIView *progressBlockView;
+@property (nonatomic, strong) TXStartupProgressView *progressView;
+@property (nonatomic, strong) UILabel *progressDetailLabel;
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIVisualEffectView *cardGlass;
+@property (nonatomic, strong) UIView *cardSolid;
 @property (nonatomic, strong) UILabel *reasonLabel;
 // Crash notice: shown when the last guest session ended in a guest
 // panic or kernel abort (see KernEngine.lastSessionCrashed). The
@@ -42,6 +240,8 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 @property (nonatomic, strong) UILabel *infoLabel;
 @property (nonatomic, assign) BOOL crashChoiceShown; // refreshCrashNotice's verdict, read by refreshButtons in the same refresh pass. Derived scratch, not flow state: it is recomputed every refresh, so it stays here.
 @property (nonatomic, strong) MTKView *guestView; // the guest framebuffer; never seen
+@property (nonatomic, strong) UIView *actionsContainer;
+@property (nonatomic, strong) UIStackView *logAboutStack;
 @property (nonatomic, strong) UIButton *actionButton; // Install (or Start when the guest is powered off), by state
 // Cancel, visible only while downloading: stops the download and
 // returns to Idle ("Download cancelled — tap Install to resume").
@@ -50,6 +250,8 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 // update is available: boots the installed image as-is, so the user
 // is never forced to update. The update stays available afterwards.
 @property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *logButton;
+@property (nonatomic, strong) UIButton *aboutButton;
 @property (nonatomic, strong) UIButton *eraseButton; // small destructive text button
 @property (nonatomic, strong) NSMutableArray<UIView *> *rowIcons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *rowChecks;
@@ -60,6 +262,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 // row's state from the container's accessibilityLabel (see setRow:),
 // so the containers must be kept, not just their subviews.
 @property (nonatomic, strong) NSMutableArray<UIView *> *rowViews;
+// The state each row last showed (-1 before the first refresh), so
+// the Done ping and the failure shake fire on transitions only,
+// never on the first paint.
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *rowStates;
 @property (nonatomic, strong, nullable) NSTimer *pollTimer;
 @property (nonatomic, strong, nullable) id stateChangeObserver; // block-observer token: removeObserver:self does NOT remove a block observer, so the token itself must be kept and removed in dealloc
 @property (nonatomic, strong) NSDate *startTime;
@@ -72,6 +278,11 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 @property (nonatomic, assign) int64_t lastReceived;
 @property (nonatomic, strong, nullable) NSDate *lastRateTime;
 @property (nonatomic, assign) double lastRate;
+// The header text last shown, so a phase change crossfades and
+// announces once instead of on every 0.5 s poll.
+@property (nonatomic, copy, nullable) NSString *lastHeaderText;
+@property (nonatomic, assign) BOOL didEntrance;
+@property (nonatomic, assign) BOOL startupVisible;
 // Boot-failure sheet: shown once per entry into Failed (see
 // maybePresentBootFailureSheet). Reset when the state leaves
 // Failed, so a later failure shows it again. The weak sheet
@@ -93,6 +304,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     self.rowTitles = [NSMutableArray array];
     self.rowDetails = [NSMutableArray array];
     self.rowViews = [NSMutableArray array];
+    self.rowStates = [NSMutableArray array];
+    for (NSInteger i = 0; i < TXBootStepCount; i++) {
+        [self.rowStates addObject:@(-1)];
+    }
     self.previousState = [KernEngine shared].state;
 
     // The guest's Metal view sits behind everything, full screen. The
@@ -105,91 +320,253 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     self.guestView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.guestView];
 
-    // Top row: teal dot + "Starting" left, elapsed timer right.
+    // The animated mesh-gradient background, opaque and full
+    // screen above the guest view, so the framebuffer stays unseen
+    // exactly as it did behind the old opaque scroll view. Under
+    // Reduce Transparency it hides and the plain black background
+    // shows (see applyAccessibilityDisplaySettings).
+    self.shaderView = [[TXStartupShaderView alloc] initWithFrame:self.view.bounds];
+    self.shaderView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.shaderView];
+
+    // Brand: the app mark in a 72 pt glass tile (an app-icon tile,
+    // 16 pt continuous corners), one soft teal glow sweep behind it
+    // on first appear, and the wordmark under it. The tile is
+    // decorative; the title carries the header trait.
+    UIView *tileWrap = [[UIView alloc] init];
+    tileWrap.translatesAutoresizingMaskIntoConstraints = NO;
+    tileWrap.accessibilityElementsHidden = YES;
+    [tileWrap.widthAnchor constraintEqualToConstant:72].active = YES;
+    [tileWrap.heightAnchor constraintEqualToConstant:72].active = YES;
+
+    self.glowView = [[UIView alloc] init];
+    self.glowView.userInteractionEnabled = NO;
+    self.glowView.alpha = 0;
+    self.glowView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.glowLayer = [CAGradientLayer layer];
+    self.glowLayer.type = kCAGradientLayerRadial;
+    self.glowLayer.colors = @[(id)[TXStartupTeal() colorWithAlphaComponent:0.32].CGColor,
+                              (id)[UIColor clearColor].CGColor];
+    self.glowLayer.locations = @[@0, @1];
+    self.glowLayer.startPoint = CGPointMake(0.5, 0.5);
+    self.glowLayer.endPoint = CGPointMake(1.0, 0.5);
+    [self.glowView.layer addSublayer:self.glowLayer];
+    [tileWrap addSubview:self.glowView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.glowView.centerXAnchor constraintEqualToAnchor:tileWrap.centerXAnchor],
+        [self.glowView.centerYAnchor constraintEqualToAnchor:tileWrap.centerYAnchor],
+        [self.glowView.widthAnchor constraintEqualToConstant:144],
+        [self.glowView.heightAnchor constraintEqualToConstant:144],
+    ]];
+
+    self.tileView = [[UIView alloc] init];
+    self.tileView.layer.cornerRadius = 16;
+    self.tileView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.tileView.layer.borderWidth = 0.5;
+    self.tileView.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.12] CGColor];
+    self.tileView.clipsToBounds = YES;
+    self.tileView.userInteractionEnabled = NO;
+    self.tileView.translatesAutoresizingMaskIntoConstraints = NO;
+    [tileWrap addSubview:self.tileView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.tileView.leadingAnchor constraintEqualToAnchor:tileWrap.leadingAnchor],
+        [self.tileView.trailingAnchor constraintEqualToAnchor:tileWrap.trailingAnchor],
+        [self.tileView.topAnchor constraintEqualToAnchor:tileWrap.topAnchor],
+        [self.tileView.bottomAnchor constraintEqualToAnchor:tileWrap.bottomAnchor],
+    ]];
+
+    self.tileGlass = TXLiquidGlassEffectView();
+    self.tileGlass.userInteractionEnabled = NO;
+    [self.tileView addSubview:self.tileGlass];
+    self.tileSolid = [[UIView alloc] init];
+    self.tileSolid.backgroundColor = TXThemeCardBackground();
+    self.tileSolid.hidden = YES;
+    self.tileSolid.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.tileView addSubview:self.tileSolid];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.tileGlass.leadingAnchor constraintEqualToAnchor:self.tileView.leadingAnchor],
+        [self.tileGlass.trailingAnchor constraintEqualToAnchor:self.tileView.trailingAnchor],
+        [self.tileGlass.topAnchor constraintEqualToAnchor:self.tileView.topAnchor],
+        [self.tileGlass.bottomAnchor constraintEqualToAnchor:self.tileView.bottomAnchor],
+        [self.tileSolid.leadingAnchor constraintEqualToAnchor:self.tileView.leadingAnchor],
+        [self.tileSolid.trailingAnchor constraintEqualToAnchor:self.tileView.trailingAnchor],
+        [self.tileSolid.topAnchor constraintEqualToAnchor:self.tileView.topAnchor],
+        [self.tileSolid.bottomAnchor constraintEqualToAnchor:self.tileView.bottomAnchor],
+    ]];
+
+    // The app icon at 40 pt. The icons are copied to the bundle
+    // root by build.sh; imageNamed: finds them there (the same
+    // mechanism TerminalViewController uses for FAClipboard), with
+    // a direct bundle-path load behind it.
+    UIImage *iconImage = [UIImage imageNamed:@"AppIcon1024"];
+    if (!iconImage) {
+        NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon1024" ofType:@"png"];
+        if (iconPath) iconImage = [UIImage imageWithContentsOfFile:iconPath];
+    }
+    UIImageView *iconView = [[UIImageView alloc] initWithImage:iconImage];
+    iconView.contentMode = UIViewContentModeScaleAspectFit;
+    iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.tileView addSubview:iconView];
+    [NSLayoutConstraint activateConstraints:@[
+        [iconView.centerXAnchor constraintEqualToAnchor:self.tileView.centerXAnchor],
+        [iconView.centerYAnchor constraintEqualToAnchor:self.tileView.centerYAnchor],
+        [iconView.widthAnchor constraintEqualToConstant:40],
+        [iconView.heightAnchor constraintEqualToConstant:40],
+    ]];
+
+    // Inner highlight: a whisper of light from the top edge, the
+    // way a real app icon catches it.
+    self.tileHighlightLayer = [CAGradientLayer layer];
+    self.tileHighlightLayer.colors = @[(id)[[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor,
+                                       (id)[UIColor clearColor].CGColor];
+    self.tileHighlightLayer.locations = @[@0, @1];
+    self.tileHighlightLayer.startPoint = CGPointMake(0.5, 0);
+    self.tileHighlightLayer.endPoint = CGPointMake(0.5, 0.5);
+    [self.tileView.layer addSublayer:self.tileHighlightLayer];
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.font = TXPreferredFont(UIFontTextStyleTitle1, UIFontWeightBold);
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.textAlignment = NSTextAlignmentCenter;
+    titleLabel.text = @"TermX";
+    titleLabel.accessibilityTraits |= UIAccessibilityTraitHeader;
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *brand = [[UIStackView alloc] initWithArrangedSubviews:@[tileWrap, titleLabel]];
+    brand.axis = UILayoutConstraintAxisVertical;
+    brand.alignment = UIStackViewAlignmentCenter;
+    brand.spacing = 16;
+    brand.translatesAutoresizingMaskIntoConstraints = NO;
+    self.brandView = brand;
+
+    // Status: the teal dot and the phase word, centred, with the
+    // elapsed timer under them. The dot is 8 pt (half is its
+    // corner radius, a derived value, not a theme token).
     self.statusDot = [[UIView alloc] init];
     self.statusDot.backgroundColor = TXStartupTeal();
-    // Half of the 10 pt dot: a derived value, not a theme token.
-    self.statusDot.layer.cornerRadius = 5;
+    self.statusDot.layer.cornerRadius = 4;
     self.statusDot.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.statusDot.widthAnchor constraintEqualToConstant:10].active = YES;
-    [self.statusDot.heightAnchor constraintEqualToConstant:10].active = YES;
+    [self.statusDot.widthAnchor constraintEqualToConstant:8].active = YES;
+    [self.statusDot.heightAnchor constraintEqualToConstant:8].active = YES;
 
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.statusLabel.font = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
+    self.statusLabel.adjustsFontForContentSizeCategory = YES;
     self.statusLabel.textColor = TXStartupTeal();
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.numberOfLines = 0;
     self.statusLabel.text = @"Starting";
+    self.statusLabel.accessibilityTraits |= UIAccessibilityTraitUpdatesFrequently;
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-
-    self.timerLabel = [[UILabel alloc] init];
-    self.timerLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    self.timerLabel.textColor = TXThemeSecondaryTextColor();
-    self.timerLabel.text = @"0:00";
-    self.timerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIStackView *statusRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.statusDot, self.statusLabel]];
     statusRow.axis = UILayoutConstraintAxisHorizontal;
     statusRow.spacing = 8;
     statusRow.alignment = UIStackViewAlignmentCenter;
     statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusRowView = statusRow;
 
-    UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[statusRow, self.timerLabel]];
-    topRow.axis = UILayoutConstraintAxisHorizontal;
-    topRow.alignment = UIStackViewAlignmentCenter;
-    topRow.translatesAutoresizingMaskIntoConstraints = NO;
+    self.timerLabel = [[UILabel alloc] init];
+    self.timerLabel.font = TXMonospacedDigitFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.timerLabel.adjustsFontForContentSizeCategory = YES;
+    self.timerLabel.textColor = TXThemeSecondaryTextColor();
+    self.timerLabel.textAlignment = NSTextAlignmentCenter;
+    self.timerLabel.text = @"0:00";
+    self.timerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.font = [UIFont boldSystemFontOfSize:36];
-    titleLabel.textColor = [UIColor whiteColor];
-    titleLabel.text = @"TermX";
-    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UIStackView *statusBlock = [[UIStackView alloc] initWithArrangedSubviews:@[statusRow, self.timerLabel]];
+    statusBlock.axis = UILayoutConstraintAxisVertical;
+    statusBlock.alignment = UIStackViewAlignmentCenter;
+    statusBlock.spacing = 4;
+    statusBlock.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusBlockView = statusBlock;
 
-    // Thin progress bar under the title: real progress only — the
-    // install fraction while downloading, the boot phase once the
-    // guest is booting (see KernEngine.bootProgress).
-    self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    self.progressView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.progressView.trackTintColor = TXThemeButtonBackground();
-    self.progressView.progressTintColor = TXStartupTeal();
-    self.progressView.progress = 0;
+    // Real progress only — the install fraction while downloading,
+    // the boot phase once the guest is booting (see
+    // KernEngine.bootProgress) — with the real figures under it.
+    self.progressView = [[TXStartupProgressView alloc] init];
+    self.progressDetailLabel = [[UILabel alloc] init];
+    self.progressDetailLabel.font = TXMonospacedDigitFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.progressDetailLabel.adjustsFontForContentSizeCategory = YES;
+    self.progressDetailLabel.textColor = TXThemeSecondaryTextColor();
+    self.progressDetailLabel.textAlignment = NSTextAlignmentCenter;
+    self.progressDetailLabel.numberOfLines = 0;
+    self.progressDetailLabel.hidden = YES;
+    // VoiceOver reads the figures from the progress view's value;
+    // the visible label would only repeat them.
+    self.progressDetailLabel.isAccessibilityElement = NO;
+    self.progressDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    // The checklist card: one rounded dark card holding the rows.
-    UIView *card = [[UIView alloc] init];
-    card.backgroundColor = TXThemeCardBackground();
-    card.layer.cornerRadius = TXThemeCornerRadiusCard;
-    card.layer.masksToBounds = YES;
-    card.translatesAutoresizingMaskIntoConstraints = NO;
+    UIStackView *progressBlock = [[UIStackView alloc] initWithArrangedSubviews:@[self.progressView, self.progressDetailLabel]];
+    progressBlock.axis = UILayoutConstraintAxisVertical;
+    progressBlock.spacing = 8;
+    progressBlock.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressBlockView = progressBlock;
+
+    // The checklist card: glass (the solid card colour under Reduce
+    // Transparency) with 20 pt continuous corners, holding the
+    // four rows. Rows size to their content (56 pt minimum) so
+    // accessibility text wraps instead of clipping.
+    self.cardView = [[UIView alloc] init];
+    self.cardView.layer.cornerRadius = 20;
+    self.cardView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.cardView.layer.borderWidth = 0.5;
+    self.cardView.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.12] CGColor];
+    self.cardView.clipsToBounds = YES;
+    self.cardView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cardGlass = TXLiquidGlassEffectView();
+    self.cardGlass.userInteractionEnabled = NO;
+    [self.cardView addSubview:self.cardGlass];
+    self.cardSolid = [[UIView alloc] init];
+    self.cardSolid.backgroundColor = TXThemeCardBackground();
+    self.cardSolid.hidden = YES;
+    self.cardSolid.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.cardView addSubview:self.cardSolid];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.cardGlass.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor],
+        [self.cardGlass.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
+        [self.cardGlass.topAnchor constraintEqualToAnchor:self.cardView.topAnchor],
+        [self.cardGlass.bottomAnchor constraintEqualToAnchor:self.cardView.bottomAnchor],
+        [self.cardSolid.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor],
+        [self.cardSolid.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
+        [self.cardSolid.topAnchor constraintEqualToAnchor:self.cardView.topAnchor],
+        [self.cardSolid.bottomAnchor constraintEqualToAnchor:self.cardView.bottomAnchor],
+    ]];
 
     NSArray<NSString *> *titles = @[@"System image", @"Linux kernel", @"Storage", @"Startup"];
     UIView *previousRow = nil;
     for (NSInteger i = 0; i < TXBootStepCount; i++) {
         UIView *row = [self makeRowWithTitle:titles[(NSUInteger)i]];
-        [card addSubview:row];
+        [self.cardView addSubview:row];
         [NSLayoutConstraint activateConstraints:@[
-            [row.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-            [row.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-            [row.heightAnchor constraintEqualToConstant:TXThemeChecklistRowHeightPt],
-            previousRow ? [row.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor] : [row.topAnchor constraintEqualToAnchor:card.topAnchor],
+            [row.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor],
+            [row.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
+            [row.heightAnchor constraintGreaterThanOrEqualToConstant:56],
+            previousRow ? [row.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor] : [row.topAnchor constraintEqualToAnchor:self.cardView.topAnchor],
         ]];
         if (previousRow) {
             UIView *sep = [[UIView alloc] init];
             sep.backgroundColor = TXThemeSeparatorColor();
             sep.translatesAutoresizingMaskIntoConstraints = NO;
-            [card addSubview:sep];
+            [self.cardView addSubview:sep];
             [NSLayoutConstraint activateConstraints:@[
-                [sep.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:60],
-                [sep.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-                [sep.heightAnchor constraintEqualToConstant:1],
+                [sep.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:56],
+                [sep.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
+                [sep.heightAnchor constraintEqualToConstant:1.0 / [UIScreen mainScreen].scale],
                 [sep.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor],
             ]];
         }
         previousRow = row;
     }
-    [card.bottomAnchor constraintEqualToAnchor:previousRow.bottomAnchor].active = YES;
+    [self.cardView.bottomAnchor constraintEqualToAnchor:previousRow.bottomAnchor].active = YES;
 
     // Plain-words reason, shown only when a step failed.
     self.reasonLabel = [[UILabel alloc] init];
-    self.reasonLabel.font = [UIFont systemFontOfSize:14];
+    self.reasonLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.reasonLabel.adjustsFontForContentSizeCategory = YES;
     self.reasonLabel.textColor = TXThemeReasonTextColor();
+    self.reasonLabel.textAlignment = NSTextAlignmentCenter;
     self.reasonLabel.numberOfLines = 0;
     self.reasonLabel.hidden = YES;
     self.reasonLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -198,8 +575,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // abort. Shown only when the engine says so (see
     // refreshCrashNotice); the auto-boot waits for the user's choice.
     self.crashLabel = [[UILabel alloc] init];
-    self.crashLabel.font = [UIFont systemFontOfSize:14];
+    self.crashLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.crashLabel.adjustsFontForContentSizeCategory = YES;
     self.crashLabel.textColor = [UIColor systemRedColor];
+    self.crashLabel.textAlignment = NSTextAlignmentCenter;
     self.crashLabel.numberOfLines = 0;
     self.crashLabel.hidden = YES;
     self.crashLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -208,12 +587,44 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // backgrounds (its disk is saved first) and resumes on return.
     // It does not run in the background — say so plainly.
     self.infoLabel = [[UILabel alloc] init];
-    self.infoLabel.font = [UIFont systemFontOfSize:13];
+    self.infoLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.infoLabel.adjustsFontForContentSizeCategory = YES;
     self.infoLabel.textColor = TXThemeSecondaryTextColor();
     self.infoLabel.textAlignment = NSTextAlignmentCenter;
     self.infoLabel.numberOfLines = 0;
     self.infoLabel.text = @"When you leave the app, the guest pauses and its disk is saved first. It doesn't run in the background.";
     self.infoLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // The setup column: brand, status, progress, the stage card,
+    // then the footnotes, centred at phone width on iPad. Content
+    // starts in the upper third (the top spacer, set in
+    // viewDidLayoutSubviews); the flexible spacer at the bottom
+    // hands the screen's foot to the actions.
+    UIView *bottomSpacer = [[UIView alloc] init];
+    bottomSpacer.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomSpacer.heightAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
+    [bottomSpacer setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisVertical];
+    [bottomSpacer setContentCompressionResistancePriority:1 forAxis:UILayoutConstraintAxisVertical];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[brand, statusBlock, progressBlock, self.cardView, self.reasonLabel, self.crashLabel, self.infoLabel, bottomSpacer]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 0;
+    [stack setCustomSpacing:16 afterView:brand];
+    [stack setCustomSpacing:16 afterView:statusBlock];
+    [stack setCustomSpacing:24 afterView:progressBlock];
+    [stack setCustomSpacing:12 afterView:self.cardView];
+    [stack setCustomSpacing:8 afterView:self.reasonLabel];
+    [stack setCustomSpacing:8 afterView:self.crashLabel];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scrollView.backgroundColor = [UIColor clearColor];
+    self.scrollView.bounces = YES;
+    self.scrollView.alwaysBounceVertical = NO;
+    self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [self.view addSubview:self.scrollView];
+    [self.scrollView addSubview:stack];
 
     // All controls live here, on this screen, and nowhere else:
     // Install is the only action button — one tap installs, then
@@ -223,25 +634,32 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // only when the guest is stopped and an update is available, so
     // the user can boot the installed image as-is instead of
     // updating. A hidden arranged subview collapses in the stack,
-    // so it takes no space when it is not needed.
+    // so it takes no space when it is not needed. The actions sit
+    // in the bottom safe area; the scroll content's bottom inset
+    // (viewDidLayoutSubviews) keeps the column clear of them.
     self.actionButton = [self primaryButtonWithTitle:@"Install" action:@selector(actionTapped)];
     self.cancelButton = [self buttonWithTitle:@"Cancel" action:@selector(cancelDownloadTapped)];
     self.cancelButton.hidden = YES;
     self.startButton = [self buttonWithTitle:@"Start" action:@selector(startTapped)];
     self.startButton.hidden = YES;
-    UIButton *logButton = [self buttonWithTitle:@"Log" action:@selector(logTapped)];
-    UIButton *aboutButton = [self buttonWithTitle:@"About" action:@selector(aboutTapped)];
-    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionButton, self.cancelButton, self.startButton, logButton, aboutButton]];
-    buttons.axis = UILayoutConstraintAxisVertical;
-    buttons.spacing = 12;
-    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    self.logButton = [self buttonWithTitle:@"Log" action:@selector(logTapped)];
+    self.aboutButton = [self buttonWithTitle:@"About" action:@selector(aboutTapped)];
+    // Log and About share a row at equal width; at accessibility
+    // text sizes they stack so neither label squeezes (see
+    // traitCollectionDidChange).
+    self.logAboutStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.logButton, self.aboutButton]];
+    self.logAboutStack.axis = UILayoutConstraintAxisHorizontal;
+    self.logAboutStack.distribution = UIStackViewDistributionFillEqually;
+    self.logAboutStack.spacing = 12;
+    self.logAboutStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     // Erase data disk: small, destructive, clearly separate. The
     // persistent data disk is the guest's saved state; when it is
     // broken, this is the only way back short of deleting the app.
     self.eraseButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.eraseButton setTitle:@"Erase data disk…" forState:UIControlStateNormal];
-    self.eraseButton.titleLabel.font = [UIFont systemFontOfSize:14];
+    self.eraseButton.titleLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    self.eraseButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     [self.eraseButton setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
     [self.eraseButton setTitleColor:[[UIColor systemRedColor] colorWithAlphaComponent:0.4] forState:UIControlStateDisabled];
     self.eraseButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -251,44 +669,60 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self.eraseButton.heightAnchor constraintEqualToConstant:44].active = YES;
     [self.eraseButton addTarget:self action:@selector(eraseTapped) forControlEvents:UIControlEventTouchUpInside];
 
-    // A spacer holds the title and card low on the screen, the way
-    // the Andarium screen does, instead of crowding the top row.
-    UIView *spacer = [[UIView alloc] init];
-    spacer.translatesAutoresizingMaskIntoConstraints = NO;
-    [spacer.heightAnchor constraintEqualToConstant:48].active = YES;
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionButton, self.cancelButton, self.startButton, self.logAboutStack, self.eraseButton]];
+    actions.axis = UILayoutConstraintAxisVertical;
+    actions.spacing = 12;
+    actions.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[topRow, spacer, titleLabel, self.progressView, card, self.reasonLabel, self.crashLabel, buttons, self.eraseButton, self.infoLabel]];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 28;
-    // The progress bar sits tight under the title, not a full
-    // 28-point gap away.
-    [stack setCustomSpacing:12 afterView:titleLabel];
-    [stack setCustomSpacing:28 afterView:self.progressView];
-    [stack setCustomSpacing:16 afterView:buttons];
-    [stack setCustomSpacing:20 afterView:self.eraseButton];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.actionsContainer = [[UIView alloc] init];
+    self.actionsContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.actionsContainer];
+    [self.actionsContainer addSubview:actions];
 
-    UIScrollView *scroll = [[UIScrollView alloc] init];
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    // Opaque: the guest framebuffer behind this screen is never seen.
-    scroll.backgroundColor = TXThemeBackgroundColor();
-    [self.view addSubview:scroll];
-    [scroll addSubview:stack];
+    self.topSpacerConstraint = [stack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:48];
+    NSLayoutConstraint *columnWidth = [stack.widthAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor constant:-48];
+    columnWidth.priority = 750;
+    NSLayoutConstraint *actionsWidth = [self.actionsContainer.widthAnchor constraintEqualToAnchor:self.view.widthAnchor constant:-48];
+    actionsWidth.priority = 750;
     [NSLayoutConstraint activateConstraints:@[
         [self.guestView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [self.guestView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.guestView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [self.guestView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
-        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48],
+        [self.shaderView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.shaderView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.shaderView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.shaderView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.scrollView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        self.topSpacerConstraint,
+        [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.contentLayoutGuide.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintLessThanOrEqualToAnchor:self.scrollView.contentLayoutGuide.trailingAnchor constant:-24],
+        [stack.centerXAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.centerXAnchor],
+        [stack.widthAnchor constraintLessThanOrEqualToConstant:520],
+        columnWidth,
+        [stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-24],
+        [self.scrollView.contentLayoutGuide.widthAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor],
+        [self.scrollView.contentLayoutGuide.heightAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.heightAnchor],
+        [self.actionsContainer.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+        [self.actionsContainer.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.actionsContainer.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [self.actionsContainer.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.actionsContainer.widthAnchor constraintLessThanOrEqualToConstant:520],
+        actionsWidth,
+        [actions.topAnchor constraintEqualToAnchor:self.actionsContainer.topAnchor constant:12],
+        [actions.leadingAnchor constraintEqualToAnchor:self.actionsContainer.leadingAnchor],
+        [actions.trailingAnchor constraintEqualToAnchor:self.actionsContainer.trailingAnchor],
+        [actions.bottomAnchor constraintEqualToAnchor:self.actionsContainer.bottomAnchor],
     ]];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(tx_reduceTransparencyChanged)
+                                                 name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
+                                               object:nil];
+    [self applyAccessibilityDisplaySettings];
 
     __weak typeof(self) weakSelf = self;
     self.stateChangeObserver =
@@ -310,10 +744,18 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.startupVisible = YES;
+    if (!self.didEntrance) [self tx_prepareEntrance];
+    [self applyAccessibilityDisplaySettings];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self startPollTimer];
     [self refresh];
+    [self tx_runEntranceIfNeeded];
     // A new Running state may auto-present the terminal once; coming
     // back from the terminal must not re-trigger it. A suspended
     // guest counts as up here: it resumes on its own, and resetting
@@ -331,8 +773,165 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    self.startupVisible = NO;
+    [self.shaderView stop];
+    [self tx_finishEntrance];
     [self.pollTimer invalidate];
     self.pollTimer = nil;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // Content starts in the upper third, as on Apple's setup
+    // screens: at least 48 pt down, else a tenth of the height.
+    CGFloat topSpacer = MAX(48, self.view.bounds.size.height * 0.10);
+    if (fabs(self.topSpacerConstraint.constant - topSpacer) > 0.5) {
+        self.topSpacerConstraint.constant = topSpacer;
+    }
+    // Nothing scrolls under the actions unseen.
+    CGFloat bottomInset = self.view.bounds.size.height - CGRectGetMinY(self.actionsContainer.frame) + 8;
+    if (fabs(self.scrollView.contentInset.bottom - bottomInset) > 0.5) {
+        UIEdgeInsets insets = self.scrollView.contentInset;
+        insets.bottom = bottomInset;
+        self.scrollView.contentInset = insets;
+        self.scrollView.scrollIndicatorInsets = insets;
+    }
+    self.tileHighlightLayer.frame = self.tileView.bounds;
+    self.glowLayer.frame = self.glowView.bounds;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    // Log and About stack at accessibility text sizes so neither
+    // label squeezes; the button configurations re-run so their
+    // fonts follow the new text size.
+    BOOL accessibilitySize = UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+    self.logAboutStack.axis = accessibilitySize ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    [self.actionButton setNeedsUpdateConfiguration];
+    [self.cancelButton setNeedsUpdateConfiguration];
+    [self.startButton setNeedsUpdateConfiguration];
+    [self.logButton setNeedsUpdateConfiguration];
+    [self.aboutButton setNeedsUpdateConfiguration];
+}
+
+// Reduce Transparency: the shader drops to plain black and the
+// glass surfaces become the solid card colour, as in the OpenCode
+// startup window. Reduce Motion is read where the motion happens
+// (the shader, the progress band, the entrance).
+- (void)tx_reduceTransparencyChanged {
+    [self applyAccessibilityDisplaySettings];
+}
+
+- (void)applyAccessibilityDisplaySettings {
+    BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
+    self.shaderView.hidden = reduceTransparency;
+    if (!reduceTransparency && self.startupVisible) {
+        [self.shaderView start];
+    } else {
+        [self.shaderView stop];
+    }
+    self.tileGlass.hidden = reduceTransparency;
+    self.tileSolid.hidden = !reduceTransparency;
+    self.cardGlass.hidden = reduceTransparency;
+    self.cardSolid.hidden = !reduceTransparency;
+}
+
+#pragma mark - Entrance
+
+- (NSArray<UIView *> *)tx_entranceViews {
+    return @[self.brandView, self.statusBlockView, self.progressBlockView, self.cardView,
+             self.reasonLabel, self.crashLabel, self.infoLabel, self.actionsContainer];
+}
+
+// First appearance only: the brand arrives at the swap pose (scale
+// 0.96, faded) and settles; the blocks below fade up 6 pt on a
+// 0.02-per-index stagger capped at 0.10. Under Reduce Motion the
+// whole column simply crossfades in.
+- (void)tx_prepareEntrance {
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    for (UIView *view in [self tx_entranceViews]) {
+        view.alpha = 0;
+        if (!reduceMotion) {
+            view.transform = (view == self.brandView)
+                ? CGAffineTransformMakeScale(0.96, 0.96)
+                : CGAffineTransformMakeTranslation(0, 6);
+        }
+    }
+    self.glowView.alpha = 0;
+    if (!reduceMotion) {
+        self.glowView.transform = CGAffineTransformMakeScale(0.8, 0.8);
+    }
+}
+
+- (void)tx_runEntranceIfNeeded {
+    if (self.didEntrance) return;
+    self.didEntrance = YES;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.20 animations:^{
+            for (UIView *view in [self tx_entranceViews]) {
+                view.alpha = 1;
+            }
+        }];
+        return;
+    }
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.brandView.alpha = 1;
+        self.brandView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+    NSArray<NSArray *> *groups = @[
+        @[self.statusBlockView, @0.02],
+        @[self.progressBlockView, @0.04],
+        @[self.cardView, @0.06],
+        @[self.reasonLabel, @0.08],
+        @[self.crashLabel, @0.08],
+        @[self.infoLabel, @0.08],
+        @[self.actionsContainer, @0.10],
+    ];
+    for (NSArray *group in groups) {
+        UIView *view = group[0];
+        NSTimeInterval delay = [group[1] doubleValue];
+        [UIView animateWithDuration:0.26 delay:delay usingSpringWithDamping:0.85 initialSpringVelocity:0
+                            options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            view.alpha = 1;
+            view.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
+    // One soft teal glow sweep behind the tile, then rest: scale
+    // 0.8 to 1.15 over 1.1 s, opacity up in 0.35 s and gone by
+    // 1.1 s.
+    [UIView animateKeyframesWithDuration:1.1 delay:0
+                                 options:UIViewKeyframeAnimationOptionCalculationModeCubic
+                              animations:^{
+        [UIView addKeyframeWithRelativeStartTime:0 relativeDuration:0.35 / 1.1 animations:^{
+            self.glowView.alpha = 1;
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0.35 / 1.1 relativeDuration:0.75 / 1.1 animations:^{
+            self.glowView.alpha = 0;
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0 relativeDuration:1 animations:^{
+            self.glowView.transform = CGAffineTransformMakeScale(1.15, 1.15);
+        }];
+    } completion:nil];
+}
+
+// Leaving mid-entrance (the terminal presenting over it) must not
+// strand a faded or offset column: restore identity at once.
+- (void)tx_finishEntrance {
+    for (UIView *view in [self tx_entranceViews]) {
+        [view.layer removeAllAnimations];
+        view.alpha = 1;
+        view.transform = CGAffineTransformIdentity;
+    }
+    [self.glowView.layer removeAllAnimations];
+    self.glowView.alpha = 0;
+    self.glowView.transform = CGAffineTransformIdentity;
+    // A press interrupted by leaving (the terminal presenting
+    // mid-tap) must not strand a button scaled or dimmed.
+    for (UIButton *button in @[self.actionButton, self.cancelButton, self.startButton, self.logButton, self.aboutButton]) {
+        [button.layer removeAllAnimations];
+        button.alpha = 1;
+        button.transform = CGAffineTransformIdentity;
+    }
 }
 
 - (UIView *)makeRowWithTitle:(NSString *)title {
@@ -372,24 +971,22 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     ]];
 
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    titleLabel.font = TXPreferredFont(UIFontTextStyleBody, UIFontWeightMedium);
+    titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.numberOfLines = 0;
     titleLabel.text = title;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *detailLabel = [[UILabel alloc] init];
-    detailLabel.font = [UIFont systemFontOfSize:14];
+    detailLabel.font = TXPreferredFont(UIFontTextStyleFootnote, UIFontWeightRegular);
+    detailLabel.adjustsFontForContentSizeCategory = YES;
     detailLabel.textColor = TXThemeSecondaryTextColor();
-    // Two lines, truncated: a download detail such as "Downloading…
-    // 42% · 56 MiB of 116 MiB · 2.1 MiB/s" is ~49 chars (~360 pt)
-    // in a ~298 pt area, so one line truncates it on iPhone 15
-    // Plus — and an uncapped detail (the corrupt-disk message,
-    // ~152 chars) wraps to four lines and crowds into the
-    // neighbouring rows. setRow: caps the text as well; the full
-    // text stays in the log. The 68 pt row still fits: title
-    // (16 pt) + spacing + two detail lines (14 pt each) is ~55 pt.
-    detailLabel.numberOfLines = 2;
-    detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    // Uncapped lines: the row grows with the text (56 pt minimum),
+    // so accessibility sizes wrap instead of truncating. setRow:
+    // still caps the text itself at 100 characters; the full text
+    // stays in the log.
+    detailLabel.numberOfLines = 0;
     detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, detailLabel]];
@@ -400,10 +997,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [row addSubview:icon];
     [row addSubview:labels];
     [NSLayoutConstraint activateConstraints:@[
-        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
+        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
         [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [labels.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:16],
-        [labels.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-20],
+        [labels.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
+        [labels.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
+        [labels.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:8],
+        [labels.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-8],
         [labels.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
     ]];
 
@@ -420,28 +1019,116 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     return row;
 }
 
+// Press feedback: a small scale dip under the finger and a spring
+// back on release, over the glass button's own response. Under
+// Reduce Motion the press dims instead of scaling.
+- (void)tx_addPressFeedbackToButton:(UIButton *)button {
+    [button addTarget:self action:@selector(tx_buttonTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [button addTarget:self action:@selector(tx_buttonTouchUp:)
+     forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+}
+
+- (void)tx_buttonTouchDown:(UIButton *)sender {
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.20 animations:^{
+            sender.alpha = 0.72;
+        }];
+    } else {
+        [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            sender.transform = CGAffineTransformMakeScale(0.97, 0.97);
+        } completion:nil];
+    }
+}
+
+- (void)tx_buttonTouchUp:(UIButton *)sender {
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.20 animations:^{
+            sender.alpha = 1;
+        }];
+    } else {
+        [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            sender.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
+}
+
+// A quiet glass capsule (Cancel, Start, Log, About): subheadline
+// semibold, white on glass, 44 pt minimum height so accessibility
+// text grows it instead of clipping.
 - (UIButton *)buttonWithTitle:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setTitle:title forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [button setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.5] forState:UIControlStateDisabled];
-    button.backgroundColor = TXThemeButtonBackground();
-    button.layer.cornerRadius = TXThemeCornerRadiusButton;
+    UIButtonConfiguration *config = [UIButtonConfiguration glassButtonConfiguration];
+    config.title = title;
+    config.baseForegroundColor = [UIColor whiteColor];
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+    config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
+        attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+        return attrs;
+    };
+    button.configuration = config;
+    button.configurationUpdateHandler = ^(UIButton *b) {
+        UIButtonConfiguration *c = b.configuration ? [b.configuration copy] : [UIButtonConfiguration glassButtonConfiguration];
+        c.baseForegroundColor = [UIColor whiteColor];
+        c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        c.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+        c.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+            NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
+            attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+            return attrs;
+        };
+        b.configuration = c;
+    };
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.heightAnchor constraintEqualToConstant:TXThemePrimaryButtonHeightPt].active = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self tx_addPressFeedbackToButton:button];
     return button;
 }
 
-// The primary action (Install / Start / Update / Terminal): teal
-// fill, so it reads as primary at a glance. Log, About and the
-// second Start button stay quiet (see buttonWithTitle). The title
-// is black, not white: white on this teal is 2.6:1, black is 8.08:1.
+// The primary action (Install / Start / Update / Terminal): a
+// prominent glass capsule tinted teal, so it reads as primary at
+// a glance. Log, About and the second Start button stay quiet (see
+// buttonWithTitle). The title is black, not white: white on this
+// teal is 2.6:1, black is 8.08:1. Disabled it stays teal at 0.35
+// alpha — never grey — so it still reads as the same button while
+// "Starting…" or "Downloading…" (the update handler owns that).
 - (UIButton *)primaryButtonWithTitle:(NSString *)title action:(SEL)action {
-    UIButton *button = [self buttonWithTitle:title action:action];
-    button.backgroundColor = TXStartupTeal();
-    [button setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *config = [UIButtonConfiguration prominentGlassButtonConfiguration];
+    config.title = title;
+    config.baseBackgroundColor = TXStartupTeal();
+    config.baseForegroundColor = [UIColor blackColor];
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+    config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
+        attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+        return attrs;
+    };
+    button.configuration = config;
+    button.configurationUpdateHandler = ^(UIButton *b) {
+        UIButtonConfiguration *c = b.configuration ? [b.configuration copy] : [UIButtonConfiguration prominentGlassButtonConfiguration];
+        c.baseBackgroundColor = b.enabled ? TXStartupTeal() : [TXStartupTeal() colorWithAlphaComponent:0.35];
+        c.baseForegroundColor = [UIColor blackColor];
+        c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        c.contentInsets = NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+        c.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+            NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
+            attrs[NSFontAttributeName] = TXPreferredFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+            return attrs;
+        };
+        b.configuration = c;
+    };
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:50].active = YES;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self tx_addPressFeedbackToButton:button];
     return button;
 }
 
@@ -492,7 +1179,30 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     [self refreshRows];
     [self refreshCrashNotice];
     [self refreshButtons];
-    self.progressView.progress = (float)[KernEngine shared].bootProgress;
+    // The capsule and its figures, from the same real values the
+    // rows show: the download's own detail string while
+    // downloading, the boot fraction's percent while booting,
+    // nothing otherwise. downloadDetail was already measured for
+    // the System image row in this pass when that row is active;
+    // asking again here returns the same string (the rate only
+    // moves when new bytes arrive).
+    double bootProgress = [KernEngine shared].bootProgress;
+    [self.progressView setProgress:bootProgress animated:YES];
+    double clampedProgress = MIN(MAX(bootProgress, 0), 1);
+    NSString *progressDetail = nil;
+    if (currentState == TermXStateDownloading) {
+        progressDetail = [self downloadDetail];
+        self.progressView.shimmering = YES;
+    } else if (currentState == TermXStateBooting) {
+        progressDetail = [NSString stringWithFormat:@"%lld%%", (long long)llround(clampedProgress * 100.0)];
+        self.progressView.shimmering = NO;
+    } else {
+        self.progressView.shimmering = NO;
+    }
+    self.progressDetailLabel.hidden = (progressDetail == nil);
+    self.progressDetailLabel.text = progressDetail ?: @"";
+    self.progressView.accessibilityValue = progressDetail
+        ?: [NSString stringWithFormat:@"%lld%%", (long long)llround(clampedProgress * 100.0)];
     // The automatic flow lives here, so every path that updates the
     // screen also considers it: install completing, a cold launch,
     // and the poll tick after returning to the foreground when the
@@ -620,13 +1330,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
                                 engine.dataDiskExists);
     // The primary button stays teal when disabled, only dimmer —
     // never grey — so it still reads as the same button while
-    // "Starting…" or "Downloading…". (The erase button dims via
-    // its Disabled title color instead; it has no fill.)
-    if (self.actionButton.enabled) {
-        self.actionButton.backgroundColor = TXStartupTeal();
-    } else {
-        self.actionButton.backgroundColor = [TXStartupTeal() colorWithAlphaComponent:0.35];
-    }
+    // "Starting…" or "Downloading…". Its configurationUpdateHandler
+    // owns that (teal at 0.35 alpha when disabled); nothing to set
+    // here. (The erase button dims via its Disabled title color
+    // instead; it has no fill.)
 }
 
 - (void)refreshHeader {
@@ -664,9 +1371,35 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             text = @"Not installed"; dot = TXThemeDimmedColor(); labelColor = TXThemeSecondaryTextColor();
             break;
     }
-    self.statusLabel.text = text;
-    self.statusLabel.textColor = labelColor;
-    self.statusDot.backgroundColor = dot;
+    // A phase change swaps the status in place: a short crossfade
+    // with a slight settle, and one VoiceOver announcement — not
+    // on every poll, only when the words actually change.
+    self.statusLabel.font = TXPreferredFont(UIFontTextStyleSubheadline,
+                                            engine.state == TermXStateFailed ? UIFontWeightSemibold : UIFontWeightRegular);
+    BOOL headerChanged = self.lastHeaderText && ![self.lastHeaderText isEqualToString:text];
+    if (headerChanged) {
+        BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+        if (!reduceMotion) {
+            self.statusLabel.transform = CGAffineTransformMakeScale(0.98, 0.98);
+        }
+        [UIView transitionWithView:self.statusRowView duration:0.20
+                           options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+            self.statusLabel.text = text;
+            self.statusLabel.textColor = labelColor;
+            self.statusDot.backgroundColor = dot;
+        } completion:nil];
+        if (!reduceMotion) {
+            [UIView animateWithDuration:0.20 animations:^{
+                self.statusLabel.transform = CGAffineTransformIdentity;
+            }];
+        }
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
+    } else {
+        self.statusLabel.text = text;
+        self.statusLabel.textColor = labelColor;
+        self.statusDot.backgroundColor = dot;
+    }
+    self.lastHeaderText = text;
 
     // The honest reason, only when a step failed. While it is
     // downloading, booting or running there is nothing to say.
@@ -837,10 +1570,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     UIActivityIndicatorView *spinner = self.rowSpinners[(NSUInteger)row];
     UILabel *title = self.rowTitles[(NSUInteger)row];
     UILabel *detailLabel = self.rowDetails[(NSUInteger)row];
-    // Cap the detail: the fixed 68 pt row fits two detail lines,
-    // and a long status (the corrupt-disk message, ~152 chars)
-    // would wrap to four and crowd into the neighbouring rows.
-    // The full text stays in the log.
+    // Cap the detail at 100 characters: the row grows with its
+    // text now, but a long status (the corrupt-disk message, ~152
+    // chars) is still a log line, not a row detail. The full text
+    // stays in the log.
     if (detail.length > 100) {
         detail = [[detail substringToIndex:100] stringByAppendingString:@"…"];
     }
@@ -910,6 +1643,63 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
             detailLabel.textColor = TXThemeSecondaryTextColor();
             break;
     }
+    // Change effects, on transitions only (ShipSwift's ping and
+    // shake): a teal ring radiates from a row landing on Done, and
+    // the card shakes once when a row lands on Failed. The first
+    // paint (previous -1) plays neither.
+    NSInteger previous = [self.rowStates[(NSUInteger)row] integerValue];
+    self.rowStates[(NSUInteger)row] = @(state);
+    if (previous != -1 && !UIAccessibilityIsReduceMotionEnabled()) {
+        if (state == TXStartupRowDone && previous != TXStartupRowDone) {
+            [self tx_pingRowIconAtIndex:row];
+        }
+        if (state == TXStartupRowFailed && previous != TXStartupRowFailed) {
+            [self tx_shakeCard];
+        }
+    }
+}
+
+// One expanding teal ring from the row's icon: stroke 2, scale 1
+// to 2.4 over 0.9 s, opacity 0 to 0.7 in 0.05 s then out over
+// 0.85 s (ShipSwift's swPing, one ring).
+- (void)tx_pingRowIconAtIndex:(NSInteger)row {
+    UIView *icon = self.rowIcons[(NSUInteger)row];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.frame = icon.bounds;
+    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(icon.bounds, 1, 1)].CGPath;
+    ring.strokeColor = [TXStartupTeal() CGColor];
+    ring.fillColor = [UIColor clearColor].CGColor;
+    ring.lineWidth = 2;
+    ring.opacity = 0;
+    [icon.layer addSublayer:ring];
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @1;
+    scale.toValue = @2.4;
+    scale.duration = 0.9;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = @[@0, @0.7, @0];
+    fade.keyTimes = @[@0, @0.056, @1.0];
+    fade.duration = 0.9;
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = @[scale, fade];
+    group.duration = 0.9;
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        [ring removeFromSuperlayer];
+    }];
+    [ring addAnimation:group forKey:@"txPing"];
+    [CATransaction commit];
+}
+
+// One decaying shake of the card (ShipSwift's swShake at amplitude
+// 6: -6, 5.4, -4.2, 3, -1.8, 0 over 0.42 s).
+- (void)tx_shakeCard {
+    CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+    shake.values = @[@0, @-6, @5.4, @-4.2, @3, @-1.8, @0];
+    shake.keyTimes = @[@0, @0.143, @0.310, @0.476, @0.643, @0.810, @1.0];
+    shake.duration = 0.42;
+    [self.cardView.layer addAnimation:shake forKey:@"txShake"];
 }
 
 // Automatic boot: one tap on Install is the whole flow. When the
@@ -1213,6 +2003,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     TerminalViewController *terminal = [[TerminalViewController alloc] init];
     terminal.clearScreenOnBoot = clearScreen;
     terminal.modalPresentationStyle = UIModalPresentationFullScreen;
+    terminal.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [self presentViewController:terminal animated:YES completion:nil];
 }
 
