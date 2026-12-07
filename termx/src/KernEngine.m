@@ -1183,24 +1183,40 @@ static BOOL TXPathUsableOnKernelCommandLine(NSString* path) {
     return _dataDiskReady;
 }
 
+// The short form of a release tag for the startup row:
+// "rootfs-20261129-slim-fix10" -> "slim-fix10" (drop the
+// "rootfs-" prefix and the 8-digit date segment). A tag that
+// does not parse keeps its full form; the full tag stays in
+// About (installedImageRelease) and the log either way.
+static NSString* TXShortImageName(NSString* tag) {
+    NSArray<NSString*>* parts = [tag componentsSeparatedByString:@"-"];
+    if (parts.count >= 3 && [parts[0] isEqualToString:@"rootfs"] &&
+        parts[1].length == 8 &&
+        [parts[1] rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
+        return [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)] componentsJoinedByString:@"-"];
+    }
+    return tag;
+}
+
 - (NSString*)kernelDetail {
-    NSString* ram = kGuestMemoryMiB >= 1024
-        ? [NSString stringWithFormat:@"%u GiB RAM", kGuestMemoryMiB / 1024]
-        : [NSString stringWithFormat:@"%u MiB RAM", kGuestMemoryMiB];
-    return [NSString stringWithFormat:@"6.18.60 · %u vCPUs · %@", kGuestCPUs, ram];
+    // Just the version: the startup row is one short line, and
+    // the vCPU/RAM facts live in the log's pre-flight line.
+    return @"6.18.60";
 }
 
 - (NSString*)imageDetail {
-    // The actual release tag — but only when the installed image IS
-    // this build's release. An older image's tag is not known (only
-    // the current release's hash is pinned), so it falls back to the
-    // generic name instead of naming the wrong release. In practice
-    // the startup screen shows "Update available" for an older image
-    // and never displays this string for it.
-    if ([GuestInstall installedImageIsCurrentReleaseAt:_rootfsPath]) {
-        return [NSString stringWithFormat:@"%@ · read-only", [GuestInstall rootfsReleaseTag]];
+    // The short name of the image the row is about: this build's
+    // release when it is installed, or the release a first
+    // install will fetch. An older installed image's tag is not
+    // known (only the current release's hash is pinned), so it
+    // falls back to the generic name instead of naming the
+    // wrong release. In practice the startup screen shows the
+    // update caption for an older image and never displays this
+    // string for it.
+    if ([GuestInstall installedImageIsCurrentReleaseAt:_rootfsPath] || ![self guestInstalled]) {
+        return TXShortImageName([GuestInstall rootfsReleaseTag]);
     }
-    return @"trixie slim · read-only";
+    return @"trixie slim";
 }
 
 - (NSString*)installedImageRelease {

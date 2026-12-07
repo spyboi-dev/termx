@@ -92,8 +92,8 @@ extern NSString* const kTermXStateChanged;
 @property (nonatomic, readonly) unsigned long long storageTotalBytes;
 
 // Fixed guest facts for the startup screen's row details.
-@property (nonatomic, readonly) NSString* kernelDetail;  // "6.18.60 · 2 vCPUs · 2 GiB RAM"
-@property (nonatomic, readonly) NSString* imageDetail;   // "rootfs-20261123-slim-fix5 · read-only" when current
+@property (nonatomic, readonly) NSString* kernelDetail;  // "6.18.60"
+@property (nonatomic, readonly) NSString* imageDetail;   // short image name, e.g. "slim-fix10" ("trixie slim" for an older image)
 @property (nonatomic, readonly) BOOL dataDiskReady;      // data disk exists for this boot
 
 // The release tag of the installed image, when it IS this build's

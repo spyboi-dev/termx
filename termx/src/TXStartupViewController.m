@@ -390,24 +390,30 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [self.tileSolid.bottomAnchor constraintEqualToAnchor:self.tileView.bottomAnchor],
     ]];
 
-    // The app icon at 40 pt. The icons are copied to the bundle
-    // root by build.sh; imageNamed: finds them there (the same
-    // mechanism TerminalViewController uses for FAClipboard), with
-    // a direct bundle-path load behind it.
+    // The app icon zoomed to fill the tile. The 1024 pt artwork
+    // carries its >_ glyph at ~49% of the canvas width, so a
+    // 92 pt image puts the mark at ~45 pt across the 72 pt tile
+    // with minimal margin, and the artwork's black backing runs
+    // edge to edge under the tile's own rounded corners
+    // (tileView clips), so no sharp-cornered square floats
+    // inside the glass. The icons are copied to the bundle root
+    // by build.sh; imageNamed: finds them there (the same
+    // mechanism TerminalViewController uses for FAClipboard),
+    // with a direct bundle-path load behind it.
     UIImage *iconImage = [UIImage imageNamed:@"AppIcon1024"];
     if (!iconImage) {
         NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon1024" ofType:@"png"];
         if (iconPath) iconImage = [UIImage imageWithContentsOfFile:iconPath];
     }
     UIImageView *iconView = [[UIImageView alloc] initWithImage:iconImage];
-    iconView.contentMode = UIViewContentModeScaleAspectFit;
+    iconView.contentMode = UIViewContentModeScaleAspectFill;
     iconView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.tileView addSubview:iconView];
     [NSLayoutConstraint activateConstraints:@[
         [iconView.centerXAnchor constraintEqualToAnchor:self.tileView.centerXAnchor],
         [iconView.centerYAnchor constraintEqualToAnchor:self.tileView.centerYAnchor],
-        [iconView.widthAnchor constraintEqualToConstant:40],
-        [iconView.heightAnchor constraintEqualToConstant:40],
+        [iconView.widthAnchor constraintEqualToConstant:92],
+        [iconView.heightAnchor constraintEqualToConstant:92],
     ]];
 
     // Inner highlight: a whisper of light from the top edge, the
@@ -495,8 +501,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
     // The checklist card: glass (the solid card colour under Reduce
     // Transparency) with 20 pt continuous corners, holding the
-    // four rows. Rows size to their content (48 pt minimum) so
-    // accessibility text wraps instead of clipping.
+    // four rows. Rows are a fixed 48 pt: titles and details are
+    // single-line captions (truncating at accessibility sizes
+    // rather than wrapping), so the card is always four even
+    // rows and no caption ever takes a second line.
     self.cardView = [[UIView alloc] init];
     self.cardView.layer.cornerRadius = 20;
     self.cardView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -537,7 +545,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [NSLayoutConstraint activateConstraints:@[
             [row.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor],
             [row.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor],
-            [row.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+            [row.heightAnchor constraintEqualToConstant:48],
             previousRow ? [row.topAnchor constraintEqualToAnchor:previousRow.bottomAnchor] : [row.topAnchor constraintEqualToAnchor:self.cardView.topAnchor],
         ]];
         if (previousRow) {
@@ -578,8 +586,7 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     // viewport. Clearance from the actions comes from the scroll
     // view's bottom content inset (viewDidLayoutSubviews), and
     // the top spacer gives up centring toward 48 pt when a taller
-    // state (a two-line download detail, accessibility text)
-    // needs the room to fit at rest.
+    // state (accessibility text) needs the room to fit at rest.
     UIView *bottomSpacer = [[UIView alloc] init];
     bottomSpacer.translatesAutoresizingMaskIntoConstraints = NO;
     [bottomSpacer.heightAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
@@ -770,24 +777,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     if (fabs(self.topSpacerConstraint.constant - topSpacer) > 0.5) {
         self.topSpacerConstraint.constant = topSpacer;
     }
-    // Each row detail wraps within the width left beside its
-    // title (card width minus the 48 pt icon zone, the 16 pt
-    // trailing inset, an 8 pt gap, and the title's own width):
-    // one line when it fits, a tight second line when it does
-    // not. The wrap width is set here because the card width is
-    // only known after layout.
-    CGFloat cardWidth = self.cardView.bounds.size.width;
-    if (cardWidth > 0) {
-        for (NSInteger i = 0; i < (NSInteger)self.rowDetails.count; i++) {
-            UILabel *detail = self.rowDetails[(NSUInteger)i];
-            UILabel *title = self.rowTitles[(NSUInteger)i];
-            CGFloat available = cardWidth - 48 - 16 - 8 - ceil(title.intrinsicContentSize.width);
-            available = MAX(80, available);
-            if (fabs(detail.preferredMaxLayoutWidth - available) > 0.5) {
-                detail.preferredMaxLayoutWidth = available;
-            }
-        }
-    }
+    // Row details are single-line captions bounded by their
+    // constraints (title + 8 pt gap on the left, 16 pt trailing
+    // inset on the right), so no wrap width needs setting here:
+    // every caption refreshRows passes fits that width at the
+    // default text size, and at accessibility sizes the label
+    // truncates instead of wrapping.
     // Nothing scrolls under the actions unseen: the bottom
     // inset is the actions container's height plus the safe
     // area and spacing below it, so the column's foot can
@@ -971,7 +966,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     titleLabel.font = TXPreferredFont(UIFontTextStyleBody, UIFontWeightSemibold);
     titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [UIColor whiteColor];
-    titleLabel.numberOfLines = 0;
+    // One line in the fixed 48 pt row: at accessibility sizes
+    // the detail truncates first (its compression resistance is
+    // lower), and the title truncates rather than wrapping, so
+    // no row ever grows or clips.
+    titleLabel.numberOfLines = 1;
+    titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     titleLabel.text = title;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -980,14 +980,13 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     detailLabel.adjustsFontForContentSizeCategory = YES;
     detailLabel.textColor = TXThemeSecondaryTextColor();
     // Right-aligned on the title's line, like the OpenCode stage
-    // rows: one line when it fits, a tight second line when the
-    // text is too long for the width beside the title, then
-    // truncation. The wrap width is set in viewDidLayoutSubviews.
-    // setRow: still caps the text itself at 100 characters; the
-    // full text stays in the log (and, on failure, in the reason
-    // label under the card).
+    // rows: a single-line caption. Every string refreshRows
+    // passes fits the width beside the title at the default
+    // text size; truncation is only the accessibility-size
+    // backstop. The full facts stay in the log, About, and (on
+    // failure) the boot-failure sheet.
     detailLabel.textAlignment = NSTextAlignmentRight;
-    detailLabel.numberOfLines = 2;
+    detailLabel.numberOfLines = 1;
     detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [detailLabel setContentHuggingPriority:250 forAxis:UILayoutConstraintAxisHorizontal];
     [detailLabel setContentCompressionResistancePriority:250 forAxis:UILayoutConstraintAxisHorizontal];
@@ -1004,15 +1003,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         [detailLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:titleLabel.trailingAnchor constant:8],
         [detailLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
         [detailLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [row.heightAnchor constraintGreaterThanOrEqualToAnchor:titleLabel.heightAnchor constant:16],
-        [row.heightAnchor constraintGreaterThanOrEqualToAnchor:detailLabel.heightAnchor constant:16],
     ]];
-    // The row's height is the taller label plus 8 pt top and
-    // bottom (the 48 pt floor in the card loop still applies
-    // when both labels are shorter). Required hugging and
-    // compression keep the solver from stretching a row to
-    // absorb spare column height, which is what blew the card
-    // up on device before the column's height was freed.
+    // The row's height is fixed at 48 pt in the card loop; the
+    // labels centre in it. Required vertical hugging keeps the
+    // solver from stretching a row to absorb spare column
+    // height, which is what blew the card up on device before
+    // the column's height was freed.
     [row setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [row setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [titleLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -1506,38 +1502,49 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     NSInteger failedStep = engine.failedStep;
     NSString *status = engine.statusText ?: @"";
 
+    // Every detail below is a short one-line caption sized for
+    // the width beside its title (card 382 pt at 430 pt screen
+    // width: 48 pt icon zone, 8 pt gap, 16 pt trailing inset).
+    // The full facts — release tag, vCPUs/RAM, download figures,
+    // failure reasons — stay in the progress line, the log,
+    // About, and the boot-failure sheet.
+
     // System image. A version difference is an update, never a
     // failure: the row stays done (the installed image is valid and
     // booting) and says an update is available in teal. Only a
     // genuinely damaged image fails this row.
     if (failed && failedStep == TXBootStepImage) {
-        [self setRow:TXBootStepImage state:TXStartupRowFailed detail:status];
+        [self setRow:TXBootStepImage state:TXStartupRowFailed
+              detail:[self tx_failedRowDetailForStep:TXBootStepImage status:status]];
     } else if ([engine guestInstalled]) {
         if (engine.updateAvailable) {
-            // Name the installed release alongside the update, so
-            // the user can see what is actually running. The tag is
-            // only known when the installed image IS this build's
-            // release (installedImageRelease); an older image's tag
-            // is not pinned anywhere, so it reads "older release"
-            // rather than guessing a tag.
+            // The installed image's short name alongside the
+            // update, so the user can see what is actually
+            // running. The name is only known when the installed
+            // image IS this build's release
+            // (installedImageRelease); an older image's tag is not
+            // pinned anywhere, so the caption just says an update
+            // is available rather than guessing a tag.
             NSString *installed = engine.installedImageRelease;
             NSString *detail = installed
-                ? [NSString stringWithFormat:@"Update available · installed %@", installed]
-                : @"Update available · installed older release";
+                ? [NSString stringWithFormat:@"%@ · update", engine.imageDetail]
+                : @"Update available";
             [self setRow:TXBootStepImage state:TXStartupRowUpdate detail:detail];
         } else {
             [self setRow:TXBootStepImage state:TXStartupRowDone detail:engine.imageDetail];
         }
     } else if (engine.state == TermXStateDownloading) {
-        [self setRow:TXBootStepImage state:TXStartupRowActive detail:[self downloadDetail]];
+        [self setRow:TXBootStepImage state:TXStartupRowActive detail:[self tx_rowDownloadDetail]];
     } else {
         // 116 MiB, not MB: the .gz is 121,424,080 bytes = 115.8 MiB.
-        [self setRow:TXBootStepImage state:TXStartupRowPending detail:@"Debian trixie slim · 116 MiB"];
+        [self setRow:TXBootStepImage state:TXStartupRowPending
+              detail:[NSString stringWithFormat:@"%@ · 116 MiB", engine.imageDetail]];
     }
 
     // Linux kernel.
     if (failed && failedStep == TXBootStepKernel) {
-        [self setRow:TXBootStepKernel state:TXStartupRowFailed detail:status];
+        [self setRow:TXBootStepKernel state:TXStartupRowFailed
+              detail:[self tx_failedRowDetailForStep:TXBootStepKernel status:status]];
     } else if (engine.bootPhase == TXBootPhaseServices || engine.bootPhase == TXBootPhaseReady ||
                engine.state == TermXStateRunning || engine.state == TermXStateSuspended) {
         [self setRow:TXBootStepKernel state:TXStartupRowDone detail:engine.kernelDetail];
@@ -1549,12 +1556,10 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
     // Storage.
     if (failed && failedStep == TXBootStepStorage) {
-        [self setRow:TXBootStepStorage state:TXStartupRowFailed detail:status];
+        [self setRow:TXBootStepStorage state:TXStartupRowFailed
+              detail:[self tx_failedRowDetailForStep:TXBootStepStorage status:status]];
     } else if (engine.dataDiskReady) {
-        NSString *detail = [NSString stringWithFormat:@"%@ used of %@",
-                            TXFormatBytes(engine.storageUsedBytes),
-                            TXFormatBytes(engine.storageTotalBytes)];
-        [self setRow:TXBootStepStorage state:TXStartupRowDone detail:detail];
+        [self setRow:TXBootStepStorage state:TXStartupRowDone detail:[self tx_storageDetail]];
     } else if (engine.state == TermXStateBooting) {
         [self setRow:TXBootStepStorage state:TXStartupRowActive detail:@"Opening data disk…"];
     } else if (engine.dataDiskExists) {
@@ -1562,26 +1567,79 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
         // already known from the file itself — show it here even
         // though this boot has not opened it yet. The row stays
         // Pending: opening the disk for this boot is still to come.
-        NSString *detail = [NSString stringWithFormat:@"%@ used of %@",
-                            TXFormatBytes(engine.storageUsedBytes),
-                            TXFormatBytes(engine.storageTotalBytes)];
-        [self setRow:TXBootStepStorage state:TXStartupRowPending detail:detail];
+        [self setRow:TXBootStepStorage state:TXStartupRowPending detail:[self tx_storageDetail]];
     } else {
-        [self setRow:TXBootStepStorage state:TXStartupRowPending detail:@"Data disk · persists across boots"];
+        [self setRow:TXBootStepStorage state:TXStartupRowPending detail:@"Persists across boots"];
     }
 
     // Startup.
     if (failed && failedStep == TXBootStepStartup) {
-        [self setRow:TXBootStepStartup state:TXStartupRowFailed detail:status];
+        [self setRow:TXBootStepStartup state:TXStartupRowFailed
+              detail:[self tx_failedRowDetailForStep:TXBootStepStartup status:status]];
     } else if (engine.state == TermXStateRunning || engine.state == TermXStateSuspended) {
-        [self setRow:TXBootStepStartup state:TXStartupRowDone detail:@"Shell ready · logged in as termx"];
+        [self setRow:TXBootStepStartup state:TXStartupRowDone detail:@"Shell ready"];
     } else if (engine.state == TermXStateBooting) {
         // The live phase, in teal: "Starts services" once init is
-        // running, the engine status before that.
-        NSString *detail = engine.bootPhase == TXBootPhaseServices ? @"Starts services" : status;
+        // running; before that the caption stays short ("Booting…",
+        // or the low-memory warning in two words) instead of
+        // carrying the engine's full status sentence.
+        NSString *detail = @"Booting…";
+        if (engine.bootPhase == TXBootPhaseServices) {
+            detail = @"Starts services";
+        } else if ([status containsString:@"low memory"]) {
+            detail = @"Low memory";
+        }
         [self setRow:TXBootStepStartup state:TXStartupRowActive detail:detail];
     } else {
         [self setRow:TXBootStepStartup state:TXStartupRowPending detail:@"Starts services"];
+    }
+}
+
+// The System image row's caption while the install pipeline
+// runs: the phase in a word or two, with the download percent
+// while bytes are moving. The progress line under the capsule
+// carries the full figures (bytes, rate, elapsed).
+- (NSString *)tx_rowDownloadDetail {
+    KernEngine *engine = [KernEngine shared];
+    NSString *status = engine.statusText ?: @"";
+    if ([status containsString:@"Extracting"]) return @"Extracting…";
+    if ([status containsString:@"Verifying"]) return @"Verifying…";
+    int64_t received = engine.downloadReceived;
+    int64_t expected = engine.downloadExpected;
+    if (expected <= 0) return @"Downloading…";
+    double pct = (double)received / (double)expected * 100.0;
+    if (pct > 100) pct = 100;
+    return [NSString stringWithFormat:@"Downloading… %.0f%%", pct];
+}
+
+// The Storage row's caption: used / total in one short form,
+// "7.2 / 8.0 GiB". Disk sizes are whole GiB (2/4/8/16/32), so
+// the GiB form always applies in practice; the byte formatter
+// covers anything smaller.
+- (NSString *)tx_storageDetail {
+    KernEngine *engine = [KernEngine shared];
+    unsigned long long total = engine.storageTotalBytes;
+    if (total >= (1ULL << 30)) {
+        return [NSString stringWithFormat:@"%.1f / %.1f GiB",
+                (double)engine.storageUsedBytes / (double)(1ULL << 30),
+                (double)total / (double)(1ULL << 30)];
+    }
+    return [NSString stringWithFormat:@"%@ / %@",
+            TXFormatBytes(engine.storageUsedBytes), TXFormatBytes(total)];
+}
+
+// A failed row's caption: the failure kind in a word or two.
+// The full reason (the engine's status text, which can carry a
+// raw console line) rides in the boot-failure sheet and the
+// log, not in a one-line row caption.
+- (NSString *)tx_failedRowDetailForStep:(NSInteger)step status:(NSString *)status {
+    if ([status containsString:@"timed out"]) return @"Timed out";
+    if ([status containsString:@"kept restarting"]) return @"Restart loop";
+    if ([status containsString:@"interrupted"]) return @"Interrupted";
+    switch (step) {
+        case TXBootStepImage: return @"Image error";
+        case TXBootStepStorage: return @"Disk error";
+        default: return @"Boot failed";
     }
 }
 
@@ -1623,10 +1681,12 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
     UIActivityIndicatorView *spinner = self.rowSpinners[(NSUInteger)row];
     UILabel *title = self.rowTitles[(NSUInteger)row];
     UILabel *detailLabel = self.rowDetails[(NSUInteger)row];
-    // Cap the detail at 100 characters: the row shows at most two
-    // lines of it, and a long status (the corrupt-disk message,
-    // ~152 chars) is still a log line, not a row detail. The full
-    // text stays in the log.
+    // Cap the detail at 100 characters as a backstop: every
+    // caller passes a short one-line caption (see refreshRows),
+    // and a long status (the corrupt-disk message, ~152 chars)
+    // is still a log line, not a row detail. The full text
+    // stays in the log (and, on failure, in the boot-failure
+    // sheet).
     if (detail.length > 100) {
         detail = [[detail substringToIndex:100] stringByAppendingString:@"…"];
     }
