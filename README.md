@@ -3,13 +3,13 @@
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE-GPL-2.0)
 
 Linux terminal for iPhone and iPad. Boots Debian trixie (arm64) on a
-native Linux 6.18.60 kernel and opens into a shell.
+native Linux 6.18 kernel and opens into a shell.
 
 ## Features
 
 Kernarium provides:
 
-- Linux 6.18.60 kernel compiled to native arm64 through User-mode
+- Linux 6.18 kernel compiled to native arm64 through User-mode
   Linux
 
 TermX adds:
@@ -29,7 +29,7 @@ TermX adds:
 
 ## Install
 
-1. Download the IPA (31 MiB) from
+1. Download the IPA from
    [Releases](https://github.com/spyboi-dev/termx/releases).
 2. Sideload it with SideStore, AltStore, or LiveContainer.
 3. Open TermX, pick a disk size, and tap Install. The first launch
