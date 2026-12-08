@@ -20,8 +20,8 @@ A Linux terminal for iPhone. Debian on Kernarium's native Linux kernel (mainline
 ## Installation
 
 1. Download the latest IPA from [Releases](https://github.com/spyboi-dev/termx/releases).
-2. Sideload it.
-3. Open TermX. Tap Install to download the Debian image.
+2. Sideload with SideStore, AltStore, or LiveContainer.
+3. Open TermX and tap Install. It downloads the Debian image.
 
 ## Getting started
 
@@ -33,9 +33,9 @@ sudo apt install python3 git
 
 `~/.local/bin` is on PATH.
 
-## Run in the background
+## Background
 
-Turn on **Keep running in background** in About. It uses low-precision location and needs Location Always.
+**Keep running in background** (About) uses low-precision location and requires Location Always.
 
 ## Build from source
 
