@@ -2,46 +2,53 @@
 
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE-GPL-2.0)
 
-A Linux terminal for iPhone. Debian on Kernarium's native Linux kernel (mainline 6.18).
+Linux terminal for iPhone and iPad. Boots Debian trixie (arm64) on a
+native Linux 6.18.60 kernel and opens into a shell.
 
 ## Features
 
-- **Debian trixie (arm64)**: `apt`, systemd, persistent data disk.
-- **Docker**: `sudo docker run --rm hello-world` works.
-- **Ghostty terminal**: Built on `libghostty`.
-- **Localhost proxy**: Guest ports forward to the phone's `127.0.0.1`.
-- **Built-in JIT**: StikJIT in-app. Pairs on the phone on iOS 27.
+Kernarium provides:
+
+- Linux 6.18.60 kernel compiled to native arm64 through User-mode
+  Linux
+
+TermX adds:
+
+- Debian trixie guest with working `apt` and `fastfetch` installed
+- Persistent data disk sized at install (2-32 GiB, default 2 GiB)
+- Ghostty terminal (`libghostty`) with tmux windows
+- Docker after `sudo apt install docker.io`
+- Localhost proxy: guest `127.0.0.1` services answer on the phone
+- In-app JIT pairing through StikJIT
+- Background keep-alive toggle; it uses Location Always
 
 ## Requirements
 
 - iPhone or iPad, iOS 27 or later
 - SideStore, AltStore, or LiveContainer with a developer certificate
 
-## Installation
+## Install
 
-1. Download the latest IPA from [Releases](https://github.com/spyboi-dev/termx/releases).
-2. Sideload with SideStore, AltStore, or LiveContainer.
-3. Open TermX and tap Install. It downloads the Debian image.
+1. Download the IPA (31 MiB) from
+   [Releases](https://github.com/spyboi-dev/termx/releases).
+2. Sideload it with SideStore, AltStore, or LiveContainer.
+3. Open TermX, pick a disk size, and tap Install. The first launch
+   downloads the Debian image.
 
-## Getting started
+## How it works
 
-```sh
-fastfetch
-sudo apt update
-sudo apt install python3 git
-```
+The app loads the Kernarium runtime at start. Guest memory is the
+device RAM minus a 1 GiB reserve; a vsock bridge forwards localhost
+ports.
 
-`~/.local/bin` is on PATH.
+## Build
 
-## Background
-
-**Keep running in background** (About) uses low-precision location and requires Location Always.
-
-## Build from source
-
-See [BUILD.md](BUILD.md). The runtime framework `KRuntime_6_18_4K` must be built on a Mac first. Copy it into `Frameworks/`, then run `./build.sh` in `termx/`.
+See [BUILD.md](BUILD.md). CI builds the runtime framework; copy it
+into `termx/Frameworks/`, then run `./build.sh` in `termx/`.
 
 ## License
 
-GPL-2.0-or-later (`LICENSE-GPL-2.0`). TermX derives from
-[imxieyi/Kernarium](https://github.com/imxieyi/Kernarium) (GPL-2.0). See `PORT-NOTE.md`.
+GPL-2.0-or-later (`LICENSE-GPL-2.0`). Based on
+[imxieyi/Kernarium](https://github.com/imxieyi/Kernarium) (GPL-2.0);
+UI modeled on [hbang/NewTerm](https://github.com/hbang/NewTerm)
+(Apache-2.0); rendering by Ghostty's `libghostty` (MIT).
