@@ -7,7 +7,7 @@
 # .github/workflows/build-kernarium.yml on its kernarium-engine branch,
 # same order, but cloning this project's Termx-Kernel fork instead of
 # upstream imxieyi/Kernarium):
-#   1. Clone Termx-Kernel at the pinned commit e1358dd90 (no
+#   1. Clone Termx-Kernel at the pinned commit e1b232c51 (no
 #      vendoring). The fork already carries the TermX patches (the
 #      boot-ramdisk persistent-upper change) and the localhost proxy,
 #      so no patch step runs here.
@@ -226,9 +226,9 @@ jobs:
           git init kernarium
           cd kernarium
           git remote add origin https://github.com/spyboi-dev/Termx-Kernel.git
-          git fetch --depth 1 origin e1358dd901d1cfa1c0c1895c34ff2e38152b3d62
+          git fetch --depth 1 origin e1b232c51d2e895233c71e13df85b10c8db52a00
           git checkout FETCH_HEAD
-          test "$(git rev-parse HEAD)" = e1358dd901d1cfa1c0c1895c34ff2e38152b3d62
+          test "$(git rev-parse HEAD)" = e1b232c51d2e895233c71e13df85b10c8db52a00
 
       - name: Restore build cache
         uses: actions/cache@v4
@@ -242,7 +242,7 @@ jobs:
           # upstream). Bump the key whenever the workflow or the
           # pinned commit changes in a way that must invalidate the
           # cache.
-          key: kernarium-deps-termx-kernel-57f56a935-v1
+          key: kernarium-deps-termx-kernel-57f56a935-v2
           restore-keys: |
             kernarium-deps-termx-kernel-
 
