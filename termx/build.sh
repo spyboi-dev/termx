@@ -38,7 +38,7 @@ ENTITLEMENTS="$(pwd)/TermX.entitlements"
 # reject them on iOS 26 at guest start. The preflight below refuses
 # any embedded framework above MIN. Lower to 26.0 once the 26.0 GPU
 # frameworks are vendored (framework workflow).
-MIN=27.0
+MIN=26.0
 
 # Toolchain preflight: a VM restart wipes the apt tools (clang-18,
 # ld64.lld-18 live in /usr/bin, not the workspace), and without this
