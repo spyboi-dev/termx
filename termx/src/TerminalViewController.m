@@ -310,6 +310,12 @@ static UIVisualEffectView *TXLiquidGlassEffectView(void) {
     UIEditMenuInteraction *_selectionMenuInteraction;
     CGPoint _selectionMenuPoint;
     BOOL _selectionDragActive;
+    // Whether the edit menu is on screen, and whether it opened
+    // over a selection: new output that clears that selection
+    // dismisses the menu, while a Paste-only menu (mouse
+    // captured, no selection) survives output.
+    BOOL _selectionMenuVisible;
+    BOOL _selectionMenuHadSelection;
     // Link auto-capture: URLs already surfaced (or seeded from
     // the screen at appear), so each printed URL pops the Open
     // URL sheet once; the scan generation debounces output
@@ -3425,12 +3431,18 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
     if (!hasSelection && !hasPaste) return;
     // Clamp the anchor: a menu at the lift point can sit under the
     // key row or the keyboard, or off the top under the status bar.
-    // Keep it on screen and above the toolbar's top edge.
+    // Keep it on screen and above the toolbar's top edge. The
+    // point arrives in _output coordinates and the configuration's
+    // sourcePoint (and the delegate's target rect) are read in the
+    // interaction view's coordinates too, so clamp in self.view
+    // space and convert back.
+    CGPoint viewPoint = [_output convertPoint:point toView:self.view];
     CGFloat minY = self.view.safeAreaInsets.top + 8;
     CGFloat maxY = self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 8;
     if (_toolbar) maxY = MIN(maxY, CGRectGetMinY(_toolbar.frame) - 8);
-    point.y = MAX(minY, MIN(point.y, maxY));
-    point.x = MAX(8, MIN(point.x, self.view.bounds.size.width - 8));
+    viewPoint.y = MAX(minY, MIN(viewPoint.y, maxY));
+    viewPoint.x = MAX(8, MIN(viewPoint.x, self.view.bounds.size.width - 8));
+    point = [self.view convertPoint:viewPoint toView:_output];
     _selectionMenuPoint = point;
     UIEditMenuConfiguration *config = [UIEditMenuConfiguration
         configurationWithIdentifier:@"termx-selection"
@@ -3647,11 +3659,20 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
 // The menu's contents: Copy when there is a selection, Paste when
 // the pasteboard holds a string. Built fresh each time it opens,
 // so a Copy after the selection was cleared, or a Paste with an
-// empty pasteboard, never appears.
+// empty pasteboard, never appears. The delegate method is the
+// suggestedActions variant: it is the only menu method
+// UIEditMenuInteractionDelegate declares, and the suggested
+// actions (gathered from the responder chain, where the hidden
+// input field offers Writing Tools and friends) are ignored —
+// the terminal's menu is Copy and Paste only. Returning nil
+// would present the default system menu, so an empty build
+// dismisses instead.
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction
-           menuForConfiguration:(UIEditMenuConfiguration *)configuration {
+           menuForConfiguration:(UIEditMenuConfiguration *)configuration
+               suggestedActions:(NSArray<UIMenuElement *> *)suggestedActions {
     (void)interaction;
     (void)configuration;
+    (void)suggestedActions;
     NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
     if ([_output hasSelection]) {
         UIAction *copy = [UIAction actionWithTitle:@"Copy"
@@ -3680,7 +3701,35 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         }];
         [actions addObject:paste];
     }
+    if (actions.count == 0) {
+        // The selection and the pasteboard both emptied between
+        // the presentation gate and this build: no menu, and
+        // never the default system one.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [_selectionMenuInteraction dismissMenu];
+        });
+    }
     return [UIMenu menuWithChildren:actions];
+}
+
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    willPresentMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+                           animator:(id<UIEditMenuInteractionAnimating>)animator {
+    (void)interaction;
+    (void)configuration;
+    (void)animator;
+    _selectionMenuVisible = YES;
+    _selectionMenuHadSelection = [_output hasSelection];
+}
+
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    willDismissMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+                           animator:(id<UIEditMenuInteractionAnimating>)animator {
+    (void)interaction;
+    (void)configuration;
+    (void)animator;
+    _selectionMenuVisible = NO;
+    _selectionMenuHadSelection = NO;
 }
 
 // The menu anchors to the point the long press was at (kept in
@@ -3942,6 +3991,13 @@ static NSString *TXKeyGlyphForTitle(NSString *title) {
         } else {
             [self tx_flushHeldLiveOutput];
             [self->_output feedGuestOutput:data];
+        }
+        // New output that cleared the selection under an open
+        // edit menu takes the menu with it; a Paste-only menu
+        // (no selection when it opened) stays.
+        if (self->_selectionMenuVisible && self->_selectionMenuHadSelection &&
+            ![self->_output hasSelection]) {
+            [self->_selectionMenuInteraction dismissMenu];
         }
         // VoiceOver: publish the new visible screen (coalesced).
         [self tx_updateTerminalAccessibilityValue];
