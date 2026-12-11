@@ -42,6 +42,26 @@ extern kern_return_t IORegistryEntryGetParentEntry(io_registry_entry_t entry,
                                                    io_registry_entry_t *parent);
 extern kern_return_t IORegistryEntryGetName(io_registry_entry_t entry,
                                             io_name_t name);
+extern kern_return_t IOCreatePlugInInterfaceForService(io_service_t service,
+                                                       CFUUIDRef pluginType,
+                                                       CFUUIDRef interfaceType,
+                                                       void ***theInterface,
+                                                       int32_t *theScore);
+
+// kIOUSBDeviceUserClientTypeID and kIOCFPlugInInterfaceID from
+// IOUSBLib.h / IOCFPlugIn.h. Creating the plug-in is the exact
+// path libusb's Darwin backend takes, so its result is the
+// actionable verdict, not just a raw user-client open.
+static CFUUIDRef TXUSBProbeDevicePluginType(void) {
+    return CFUUIDGetConstantUUIDWithBytes(NULL,
+        0x9d, 0xc7, 0xb7, 0x80, 0x9e, 0xc0, 0x11, 0xd4,
+        0xa5, 0x4f, 0x00, 0x0a, 0x27, 0x05, 0x28, 0x61);
+}
+static CFUUIDRef TXUSBProbeCFPluginInterface(void) {
+    return CFUUIDGetConstantUUIDWithBytes(NULL,
+        0xc2, 0x44, 0xe8, 0x58, 0x10, 0x9c, 0x11, 0xd4,
+        0x91, 0xd4, 0x00, 0x50, 0xe4, 0xc6, 0x42, 0x6f);
+}
 
 static const char *TXUSBProbeKRName(kern_return_t kr) {
     switch (kr) {
@@ -128,14 +148,53 @@ static void TXUSBProbeReleaseServices(io_service_t *services, unsigned int count
     free(services);
 }
 
-// Try IOServiceOpen at user-client types 0 and 1 (the family
+// The IOUserClientClass registry property names the exact user
+// client the kernel vends for a service; logging it makes the
+// entitlement question answerable from the log alone.
+static void TXUSBProbeLogUserClientClass(io_service_t service, const char *label, unsigned int index) {
+    CFTypeRef value = IORegistryEntryCreateCFProperty(service, CFSTR("IOUserClientClass"),
+                                                      kCFAllocatorDefault, 0);
+    char buffer[160] = {0};
+    if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
+        CFStringGetCString((CFStringRef)value, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+    }
+    TXLogEngine(@"USB probe: %s[%u] IOUserClientClass=%s", label, index,
+                buffer[0] ? buffer : "(none)");
+    if (value) CFRelease(value);
+}
+
+// Create the libusb-style device plug-in for a service. Success
+// here means the full user-space USB stack path works, which is
+// stronger than a raw IOServiceOpen. The plug-in is released
+// without opening the device interface, so nothing is claimed.
+static BOOL TXUSBProbeTryDevicePlugin(io_service_t service, unsigned int index) {
+    void **plugin = NULL;
+    int32_t score = 0;
+    kern_return_t kr = IOCreatePlugInInterfaceForService(service,
+        TXUSBProbeDevicePluginType(), TXUSBProbeCFPluginInterface(),
+        &plugin, &score);
+    TXLogEngine(@"USB probe: device[%u] IOCreatePlugInInterfaceForService kr=0x%08x (%s) score=%d plugin=%p",
+                index, kr, TXUSBProbeKRName(kr), score, (void *)plugin);
+    if (kr == KERN_SUCCESS && plugin) {
+        // IOCFPlugInInterface vtable: Release is the third entry
+        // after QueryInterface and AddRef (IUnknown layout).
+        typedef uint32_t (*TXReleaseFn)(void **);
+        TXReleaseFn release = ((TXReleaseFn *)*plugin)[2];
+        if (release) release(plugin);
+        return YES;
+    }
+    return NO;
+}
+
+// Try IOServiceOpen at user-client types 0..3 (the family
 // interprets the type; a wrong type answers BadArgument or
 // Unsupported, which still proves the call reached newUserClient
-// instead of dying at the sandbox gate). Logs every attempt,
-// closes on success. Returns YES when any type opened.
+// instead of dying at the sandbox gate). NotPrivileged or
+// NotPermitted at every type is the sandbox verdict. Logs every
+// attempt, closes on success. Returns YES when any type opened.
 static BOOL TXUSBProbeTryOpen(io_service_t service, const char *label, unsigned int index) {
     BOOL opened = NO;
-    for (uint32_t type = 0; type <= 1 && !opened; type++) {
+    for (uint32_t type = 0; type <= 3 && !opened; type++) {
         io_connect_t connect = MACH_PORT_NULL;
         kern_return_t kr = IOServiceOpen(service, mach_task_self(), type, &connect);
         TXLogEngine(@"USB probe: %s[%u] IOServiceOpen type=%u kr=0x%08x (%s)",
@@ -153,13 +212,34 @@ static BOOL TXUSBProbeTryOpen(io_service_t service, const char *label, unsigned 
 static void TXUSBProbeRun(void) {
     TXLogEngine(@"USB probe: start (task=%u)", (unsigned int)mach_task_self());
 
-    // Devices.
+    // Devices. Match both the host-family class and the legacy
+    // family class, then dedupe: whichever name iOS 27 publishes
+    // under, the device list is complete either way.
     io_service_t *devices = NULL;
     unsigned int deviceCount = 0;
     kern_return_t kr = TXUSBProbeMatchingServices("IOUSBHostDevice", &devices, &deviceCount);
     TXLogEngine(@"USB probe: IOUSBHostDevice matching kr=0x%08x (%s) count=%u",
                 kr, TXUSBProbeKRName(kr), deviceCount);
+    io_service_t *legacyDevices = NULL;
+    unsigned int legacyDeviceCount = 0;
+    kern_return_t legacyKR = TXUSBProbeMatchingServices("IOUSBDevice", &legacyDevices, &legacyDeviceCount);
+    TXLogEngine(@"USB probe: IOUSBDevice matching kr=0x%08x (%s) count=%u",
+                legacyKR, TXUSBProbeKRName(legacyKR), legacyDeviceCount);
+    for (unsigned int l = 0; l < legacyDeviceCount; l++) {
+        BOOL duplicate = NO;
+        for (unsigned int d = 0; d < deviceCount; d++) {
+            if (IOObjectIsEqualTo(legacyDevices[l], devices[d])) { duplicate = YES; break; }
+        }
+        if (duplicate) {
+            IOObjectRelease(legacyDevices[l]);
+        } else {
+            devices = realloc(devices, sizeof(io_service_t) * (deviceCount + 1));
+            devices[deviceCount++] = legacyDevices[l];
+        }
+    }
+    free(legacyDevices);
     unsigned int deviceOpenOK = 0;
+    unsigned int devicePluginOK = 0;
     for (unsigned int i = 0; i < deviceCount; i++) {
         io_name_t name = {0};
         io_name_t className = {0};
@@ -172,7 +252,9 @@ static void TXUSBProbeRun(void) {
         long long devProto = TXUSBProbeNumberProperty(devices[i], CFSTR("bDeviceProtocol"));
         TXLogEngine(@"USB probe: device[%u] name=%s class=%s vid=0x%04llx pid=0x%04llx deviceClass=%lld/%lld/%lld",
                     i, name, className, vid, pid, devClass, devSub, devProto);
+        TXUSBProbeLogUserClientClass(devices[i], "device", i);
         if (TXUSBProbeTryOpen(devices[i], "device", i)) deviceOpenOK++;
+        if (TXUSBProbeTryDevicePlugin(devices[i], i)) devicePluginOK++;
     }
 
     // Interfaces under those devices: the bulk-transfer gate.
@@ -181,6 +263,24 @@ static void TXUSBProbeRun(void) {
     kr = TXUSBProbeMatchingServices("IOUSBHostInterface", &interfaces, &interfaceCount);
     TXLogEngine(@"USB probe: IOUSBHostInterface matching kr=0x%08x (%s) count=%u",
                 kr, TXUSBProbeKRName(kr), interfaceCount);
+    io_service_t *legacyInterfaces = NULL;
+    unsigned int legacyInterfaceCount = 0;
+    kern_return_t legacyIfaceKR = TXUSBProbeMatchingServices("IOUSBInterface", &legacyInterfaces, &legacyInterfaceCount);
+    TXLogEngine(@"USB probe: IOUSBInterface matching kr=0x%08x (%s) count=%u",
+                legacyIfaceKR, TXUSBProbeKRName(legacyIfaceKR), legacyInterfaceCount);
+    for (unsigned int l = 0; l < legacyInterfaceCount; l++) {
+        BOOL duplicate = NO;
+        for (unsigned int d = 0; d < interfaceCount; d++) {
+            if (IOObjectIsEqualTo(legacyInterfaces[l], interfaces[d])) { duplicate = YES; break; }
+        }
+        if (duplicate) {
+            IOObjectRelease(legacyInterfaces[l]);
+        } else {
+            interfaces = realloc(interfaces, sizeof(io_service_t) * (interfaceCount + 1));
+            interfaces[interfaceCount++] = legacyInterfaces[l];
+        }
+    }
+    free(legacyInterfaces);
     // Pipes, counted per interface by parent match below.
     io_service_t *pipes = NULL;
     unsigned int pipeCount = 0;
@@ -222,6 +322,7 @@ static void TXUSBProbeRun(void) {
         TXLogEngine(@"USB probe: interface[%u] device=%d number=%lld alt=%lld class=%lld subclass=%lld protocol=%lld endpoints=%lld pipes=%u",
                     i, parentDevice, ifaceNumber, altSetting,
                     ifaceClass, ifaceSub, ifaceProto, numEndpoints, ifacePipes);
+        TXUSBProbeLogUserClientClass(interfaces[i], "interface", i);
         if (TXUSBProbeTryOpen(interfaces[i], "interface", i)) interfaceOpenOK++;
     }
     TXUSBProbeReleaseServices(pipes, pipeCount);
@@ -252,8 +353,17 @@ static void TXUSBProbeRun(void) {
     TXUSBProbeReleaseServices(controllers, controllerCount);
 
     TXUSBProbeReleaseServices(devices, deviceCount);
-    TXLogEngine(@"USB probe: done devices=%u deviceOpenOK=%u interfaces=%u interfaceOpenOK=%u",
-                deviceCount, deviceOpenOK, interfaceCount, interfaceOpenOK);
+    TXLogEngine(@"USB probe: done devices=%u deviceOpenOK=%u devicePluginOK=%u interfaces=%u interfaceOpenOK=%u",
+                deviceCount, deviceOpenOK, devicePluginOK, interfaceCount, interfaceOpenOK);
+    // One-line verdict so the log settles the question without
+    // interpretation: plugin or interface open means host access
+    // works; devices seen with no opens means the sandbox gate
+    // held; no devices means host role or enumeration failed.
+    const char *verdict = "no-devices";
+    if (devicePluginOK > 0 || interfaceOpenOK > 0) verdict = "usb-host-open";
+    else if (deviceOpenOK > 0) verdict = "device-open-only";
+    else if (deviceCount > 0) verdict = "enumerated-no-open";
+    TXLogEngine(@"USB probe: verdict=%s", verdict);
     TXLogFlush();
 }
 
