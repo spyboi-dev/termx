@@ -6,5 +6,15 @@
 	<true/>
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
+	<key>com.apple.USBCEntitlement</key>
+	<true/>
+	<key>com.apple.security.iokit-user-client-class</key>
+	<array>
+		<string>AppleUSBHostDeviceUserClient</string>
+		<string>AppleUSBHostInterfaceUserClient</string>
+		<string>AppleUSBHostFrameworkDeviceClient</string>
+		<string>AppleUSBHostFrameworkInterfaceClient</string>
+		<string>AppleHPMUserClient</string>
+	</array>
 </dict>
 </plist>

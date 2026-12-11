@@ -189,8 +189,11 @@ def check(binary_path, keys):
             return 1
     entitlements = plistlib.loads(blob[8:])
     for key in keys:
-        if entitlements.get(key) is not True:
-            print("entitlement %s is not set true" % key, file=sys.stderr)
+        value = entitlements.get(key)
+        # Boolean keys must be true; array keys (the IOKit
+        # user-client class list) must be present and non-empty.
+        if value is not True and not (isinstance(value, list) and value):
+            print("entitlement %s is not set" % key, file=sys.stderr)
             return 1
     return 0
 

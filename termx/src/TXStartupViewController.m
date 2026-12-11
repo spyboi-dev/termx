@@ -8,6 +8,7 @@
 #import "TXStartupShaderView.h"
 #import "TXStikJITCoordinator.h"
 #import "TXTheme.h"
+#import "TXUSBProbe.h"
 #import "TerminalViewController.h"
 #import <CoreText/CoreText.h>
 #import <MetalKit/MetalKit.h>
@@ -723,6 +724,8 @@ typedef NS_ENUM(NSInteger, TXStartupRowState) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    // One-shot IOKit USB host diagnostic (results in engine.log).
+    [TXUSBProbe runProbeOnceAtStartup];
     [self startPollTimer];
     [self refresh];
     [self tx_runEntranceIfNeeded];
